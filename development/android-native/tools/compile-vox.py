@@ -2,7 +2,7 @@
 import argparse
 from bisect import bisect_right
 import json
-from math import lcm
+from math import isfinite, lcm
 from pathlib import Path
 import struct
 from xml.etree import ElementTree
@@ -11,17 +11,31 @@ from xml.etree import ElementTree
 TICKS_PER_QUARTER = 48
 
 
+def int32(value):
+    number = int(value)
+    if not -(2**31) <= number < 2**31:
+        raise ValueError(f"VOX integer exceeds the chart range: {number}")
+    return number
+
+
 class VoxClock:
     def __init__(self, beats, tempos, resolution=TICKS_PER_QUARTER):
+        if resolution <= 0 or not beats or not tempos:
+            raise ValueError("Invalid VOX meter, tempo map or resolution")
         self.meters = []
         self.meter_bars = []
         rows = [row.split() for row in beats]
         # Gate of Atlantis has a 1/36 measure, which is fractional at 48 PPQN.
-        self.scale = lcm(4 * resolution, *(int(row[2]) for row in rows)) // (4 * resolution)
+        grid = int32(4 * resolution)
+        for row in rows:
+            grid = int32(lcm(grid, int32(row[2])))
+        self.scale = grid // (4 * resolution)
         self.ticks_per_quarter = resolution * self.scale
+        if self.ticks_per_quarter < 4:
+            raise ValueError("Invalid VOX beat resolution")
         for position, numerator, denominator in rows:
-            bar, beat, offset = map(int, position.split(","))
-            numerator, denominator = int(numerator), int(denominator)
+            bar, beat, offset = map(int32, position.split(","))
+            numerator, denominator = int32(numerator), int32(denominator)
             if beat != 1 or offset or numerator <= 0 or denominator <= 0:
                 raise ValueError(f"Unsupported meter change {position} {numerator}/{denominator}")
             start = self.tick(position) if self.meters else 0
@@ -38,6 +52,8 @@ class VoxClock:
             position, bpm, *flags = row.split()
             tick = self.tick(position)
             bpm = float(bpm)
+            if not isfinite(bpm) or bpm <= 0:
+                raise ValueError(f"Invalid VOX BPM: {bpm}")
             if previous_bpm is not None:
                 time_ms += (tick - previous_tick) / self.ticks_per_quarter * (60_000 / previous_bpm)
             self.tempo_ticks.append(tick)
@@ -45,19 +61,21 @@ class VoxClock:
             previous_tick, previous_bpm = tick, bpm
 
     def tick(self, position):
-        bar, beat, offset = map(int, position.split(","))
+        bar, beat, offset = map(int32, position.split(","))
         meter = self.meters[bisect_right(self.meter_bars, bar) - 1]
         beats = (bar - meter["bar"]) * meter["numerator"] + beat - 1
-        return meter["tick"] + beats * (4 * self.ticks_per_quarter // meter["denominator"]) + offset * self.scale
+        return int32(meter["tick"] + int32(beats) * (4 * self.ticks_per_quarter // meter["denominator"]) + offset * self.scale)
 
     def milliseconds(self, tick):
         tempo = self.tempos[bisect_right(self.tempo_ticks, tick) - 1]
         value = tempo["time_ms"] + (tick - tempo["tick"]) / self.ticks_per_quarter * (60_000 / tempo["bpm"])
+        if not isfinite(value):
+            raise ValueError("Invalid VOX timestamp")
         # Fumen stores the result of the double-precision clock as a float.
         return struct.unpack("<f", struct.pack("<f", value))[0]
 
 
-def compile_chart(raw, judgment, metadata):
+def parse_chart(raw):
     sections = {}
     section = None
     # Some later charts have UTF-8 author comments in otherwise ASCII/CP932
@@ -72,9 +90,11 @@ def compile_chart(raw, judgment, metadata):
             section = sections.setdefault(line[1:], [])
         elif section is not None:
             section.append(line)
+    if section is not None:
+        raise ValueError("Unterminated VOX section at end of file")
     resolution, = sections.get("BEAT RESOLUTION", [str(TICKS_PER_QUARTER)])
-    clock = VoxClock(sections["BEAT INFO"], sections["BPM INFO"], int(resolution))
-    version = int(sections["FORMAT VERSION"][0])
+    clock = VoxClock(sections["BEAT INFO"], sections["BPM INFO"], int32(resolution))
+    version = int32(sections["FORMAT VERSION"][0])
 
     events = []
     for track in range(1, 9):
@@ -82,12 +102,23 @@ def compile_chart(raw, judgment, metadata):
             position, *fields = row.split()
             start = clock.tick(position)
             step = (9 if version >= 13 else 8) if track in (1, 8) else 2
+            if track in (1, 8):
+                if not fields or not isfinite(struct.unpack("<f", struct.pack("<f", float(fields[0])))[0]):
+                    raise ValueError(f"Invalid laser coordinate at {position}")
+                for index in (1, 3, 4, step):
+                    if index < len(fields):
+                        int32(fields[index])
+            else:
+                if track in (2, 7) and len(fields) > 1:
+                    int32(fields[1])
+                if len(fields) > 2:
+                    int32(fields[2])
             if clock.scale != 1 and len(fields) > step:
-                fields[step] = str(int(fields[step]) * clock.scale)
+                fields[step] = str(int32(int32(fields[step]) * clock.scale))
             event = {"track": track, "position": position, "tick": start,
                      "time_ms": clock.milliseconds(start), "fields": fields}
-            if 2 <= track <= 7 and int(fields[0]) > 0:
-                end = start + int(fields[0]) * clock.scale
+            if 2 <= track <= 7 and (length := int32(fields[0])) > 0:
+                end = int32(start + length * clock.scale)
                 event["hold_end"] = {"tick": end, "time_ms": clock.milliseconds(end)}
             events.append(event)
     events.sort(key=lambda event: event["tick"])
@@ -97,8 +128,8 @@ def compile_chart(raw, judgment, metadata):
         position, name, mode, duration, *parameters = row.split()
         start = clock.tick(position)
         controls.append({"name": name, "position": position, "tick": start,
-                         "time_ms": clock.milliseconds(start), "mode": int(mode),
-                         "duration_ticks": int(duration) * clock.scale, "parameters": parameters})
+                         "time_ms": clock.milliseconds(start), "mode": int32(mode),
+                         "duration_ticks": int32(int32(duration) * clock.scale), "parameters": parameters})
     # Automation Paradise splices these controller curves into a new chart.
     # Regular charts read the complete original POSTEFFECT rows on Android.
     for row in sections.get("POSTEFFECT", []):
@@ -109,8 +140,8 @@ def compile_chart(raw, judgment, metadata):
         start = clock.tick(position)
         first, last = values[-2:]
         controls.append({"name": name + label, "position": position, "tick": start,
-                         "time_ms": clock.milliseconds(start), "mode": int(mode),
-                         "duration_ticks": 0 if duration.endswith("ms") else int(duration) * clock.scale,
+                         "time_ms": clock.milliseconds(start), "mode": int32(mode),
+                         "duration_ticks": 0 if duration.endswith("ms") else int32(int32(duration) * clock.scale),
                          "parameters": [first.removesuffix("f"), last.removesuffix("f")]})
     controls.sort(key=lambda event: event["tick"])
 
@@ -118,14 +149,16 @@ def compile_chart(raw, judgment, metadata):
     end_tick = clock.tick(end_position)
     meter = clock.meters[0]
     return {
-        **metadata,
         "ticks_per_quarter": clock.ticks_per_quarter, "bpm": clock.tempos[0]["bpm"],
         "meter": [meter["numerator"], meter["denominator"]],
         "tempo_map": clock.tempos, "meter_map": clock.meters,
         "chart_end": {"position": end_position, "tick": end_tick, "time_ms": clock.milliseconds(end_tick)},
         "events": events, "controllers": controls, "other_vox_sections": sections,
-        "judgment": judgment["judgment"], "offsets": judgment["offsets"],
     }
+
+
+def compile_chart(raw, judgment, metadata):
+    return {**metadata, **parse_chart(raw), "judgment": judgment["judgment"], "offsets": judgment["offsets"]}
 
 
 def main():

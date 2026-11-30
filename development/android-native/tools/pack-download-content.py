@@ -2,13 +2,15 @@
 import argparse
 from collections import Counter
 from contextlib import contextmanager
+from importlib import import_module
+from itertools import groupby
 import json
 from pathlib import Path, PurePosixPath
 import shutil
 import sys
 from tempfile import TemporaryDirectory
 from uuid import uuid4
-from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
+from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile, ZipInfo
 
 
 def load(path):
@@ -134,56 +136,102 @@ def build_crew(destination, external, builtin, reference=None):
     return name, count
 
 
-def reuse_crew_archive(path):
-    with ZipFile(path) as archive:
+def copy_crew_archive(source, stage):
+    name = "SDVX-extra-crew.zip"
+    target = stage / name
+    shutil.copyfile(source, target)
+    with ZipFile(target) as archive:
+        for key in ("crew/catalog.json", "crew/voice/index.json"):
+            archive.getinfo(key)
         if ".nomedia" in archive.namelist():
-            return len(archive.filelist)
-    # Earlier crew ZIPs omitted the marker. Preserve the existing compressed entries.
-    with TemporaryDirectory(prefix=".crew-", dir=path.parent) as scratch:
-        partial = Path(scratch) / path.name
-        shutil.copyfile(path, partial)
-        with ZipFile(partial, "a") as archive:
-            archive.writestr(".nomedia", b"", ZIP_STORED)
-            count = len(archive.filelist)
-        partial.replace(path)
-    return count
+            if archive.getinfo(".nomedia").file_size:
+                raise ValueError(f"Invalid .nomedia in {source}")
+            return name, len(archive.filelist)
+    # Only the unpublished copy may be upgraded.
+    with ZipFile(target, "a") as archive:
+        archive.writestr(".nomedia", b"", ZIP_STORED)
+        return name, len(archive.filelist)
 
 
-def build_songs(output, directories, unpacked):
-    if unpacked:
-        (output / ".nomedia").touch()
-        music = output / "music"
-        music.mkdir(exist_ok=True)
-        for directory in directories:
-            shutil.copytree(directory, music / directory.name, dirs_exist_ok=True)
-        print(f"Copied {len(directories):,} song directories to {music}", flush=True)
-        return [], Counter()
+def validated_songs(candidates, unpacked_music):
+    parse_chart = import_module("compile-vox").parse_chart
+    for directory, eligible in sorted(candidates.items()):
+        files = []
+        playable = False
+        for path in sorted(directory.rglob("*")):
+            if not path.is_file():
+                continue
+            raw = None
+            if path.suffix.lower() == ".vox":
+                raw = path.read_bytes()
+                try:
+                    chart = parse_chart(raw)
+                    if not chart["events"] or chart["chart_end"]["time_ms"] <= 0:
+                        raise ValueError("No playable track events or positive end position")
+                except (ValueError, KeyError, IndexError, ArithmeticError) as error:
+                    relative = path.relative_to(directory)
+                    print(f"Skipped invalid VOX {directory.name}/{relative}: {error}", flush=True)
+                    if unpacked_music is not None:
+                        old = unpacked_music / directory.name / relative
+                        if old.exists():
+                            if not old.resolve().is_relative_to(unpacked_music.resolve()) or old.samefile(path):
+                                raise ValueError(f"Refusing to remove a chart outside the export: {old}")
+                            old.unlink()
+                    continue
+                if path in eligible:
+                    playable = True
+            files.append((path, raw))
+        if playable:
+            yield directory, files
+        else:
+            print(f"Skipped {directory.name}: no valid qualifying VOX", flush=True)
 
+
+def build_songs(output, candidates, unpacked):
+    music = output / "music" if unpacked else None
+    accepted = validated_songs(candidates, music)
     total = Counter()
     names = []
-    batch_size = 500
-    for start in range(0, len(directories), batch_size):
-        batch = directories[start:start + batch_size]
-        name = f"SDVX-s3v-songs-{start // batch_size + 1:02d}.zip"
+    count = 0
+    if unpacked:
+        (output / ".nomedia").touch()
+        music.mkdir(exist_ok=True)
+        for directory, files in accepted:
+            for path, raw in files:
+                target = music / directory.name / path.relative_to(directory)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                if raw is None:
+                    shutil.copy2(path, target)
+                else:
+                    target.write_bytes(raw)
+                    shutil.copystat(path, target)
+            count += 1
+        print(f"Copied {count:,} song directories to {music}", flush=True)
+        return names, total, count
+
+    for batch, members in groupby(enumerate(accepted), key=lambda item: item[0] // 500):
+        name = f"SDVX-s3v-songs-{batch + 1:02d}.zip"
         destination = output / name
         partial = destination.with_suffix(".zip.partial")
-        print(f"{name}: packing {start+1:,}–{start+len(batch):,}/{len(directories):,}", flush=True)
         try:
             with ZipFile(partial, "w") as archive:
                 archive.writestr(".nomedia", b"", ZIP_STORED)
-                for directory in batch:
-                    for file in sorted(directory.rglob("*")):
-                        if file.is_file():
-                            key = PurePosixPath("music", directory.name, *file.relative_to(directory).parts)
-                            add_file(archive, file, key.as_posix())
-                            total[file.suffix] += 1
-                count = len(archive.filelist)
+                for _, (directory, files) in members:
+                    for path, raw in files:
+                        key = PurePosixPath("music", directory.name, *path.relative_to(directory).parts).as_posix()
+                        if raw is None:
+                            add_file(archive, path, key)
+                        else:
+                            archive.writestr(ZipInfo.from_file(path, key), raw, ZIP_STORED)
+                        total[path.suffix] += 1
+                    count += 1
+                entries = len(archive.filelist)
             partial.replace(destination)
         finally:
             partial.unlink(missing_ok=True)
         names.append(name)
-        print(f"{name}: {count:,} entries, {destination.stat().st_size / 2**30:.2f} GiB", flush=True)
-    return names, total
+        print(f"{name}: {entries:,} entries, {destination.stat().st_size / 2**30:.2f} GiB", flush=True)
+    return names, total, count
 
 
 def incremental_songs(music, baseline, requested):
@@ -193,7 +241,7 @@ def incremental_songs(music, baseline, requested):
     else:
         catalog = load(baseline)
     found = set()
-    directories = []
+    directories = {}
     for song in catalog:
         song_id = song["id"]
         if requested and song_id not in requested:
@@ -222,11 +270,10 @@ def incremental_songs(music, baseline, requested):
             jackets = (row["jacket"], f"{slot}.png", f"{shared}_b.png",
                        f"{shared}.png", f"{slot}_s.png", f"{shared}_s.png")
             if any((directory / jacket).is_file() for jacket in jackets):
-                directories.append(directory)
+                directories.setdefault(directory, set()).add(directory / row["chart"])
                 found.add(song_id)
-                break
-    print(f"Found {len(directories):,} incremental song directories", flush=True)
-    return sorted(directories), found
+    print(f"Found {len(directories):,} candidate incremental song directories", flush=True)
+    return directories, found
 
 
 def main():
@@ -238,7 +285,10 @@ def main():
     parser.add_argument("--song-catalog", type=Path, metavar="APK_OR_JSON",
                         help="Export only playable song additions to this APK or library.json")
     parser.add_argument("--directory", action="store_true", help="Copy songs to an unpacked music directory")
+    parser.add_argument("--crew-archive", type=Path, help="Use this known matching crew ZIP only if prepared inputs are unavailable")
     args = parser.parse_args()
+    if args.crew_archive and (args.songs or args.song_catalog or args.directory):
+        parser.error("--crew-archive requires a delivery that includes crew")
     sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "tools"))
     from hdd_inputs import locate_contents
 
@@ -246,14 +296,14 @@ def main():
     music = contents / "data/music"
     output = args.output.resolve()
     original_music = music.resolve()
-    if output.is_relative_to(original_music) or (args.directory and (output / "music").resolve() == original_music):
+    if output.is_relative_to(original_music) or (args.directory and (output / "music").resolve().is_relative_to(original_music)):
         parser.error("Choose an output directory outside the original HDD music directory.")
     requested = set(args.songs or ())
     if args.song_catalog:
         directories, found = incremental_songs(music, args.song_catalog, requested)
     else:
         found = set()
-        directories = []
+        directories = {}
         for directory in sorted(music.iterdir()):
             prefix, sep, _ = directory.name.partition("_")
             if not sep or not prefix.isascii() or not prefix.isdecimal() or not directory.is_dir():
@@ -261,8 +311,9 @@ def main():
             song_id = int(prefix)
             if requested and song_id not in requested:
                 continue
-            if any(directory.glob("*.vox")):
-                directories.append(directory)
+            charts = {p for p in directory.iterdir() if p.is_file() and p.suffix.lower() == ".vox"}
+            if charts:
+                directories[directory] = charts
                 found.add(song_id)
     if missing := requested - found:
         reason = "without a playable addition in the baseline catalog" if args.song_catalog else "without a local VOX directory"
@@ -274,7 +325,7 @@ def main():
         return
 
     with delivery_directory(output) as stage:
-        names, totals = build_songs(stage, directories, False)
+        names, totals, count = build_songs(stage, directories, False)
         if args.song_catalog or args.songs:
             return
 
@@ -283,26 +334,15 @@ def main():
         reference = runtime / "assets-reference"
         external = args.project / "development/download-content"
         crew_name, crew_count = None, 0
-        crew_output = output / "SDVX-extra-crew.zip"
-        pointer = output / "latest.json"
-        if pointer.is_file():
-            previous = load(pointer)["directory"]
-            if not isinstance(previous, str) or not previous.startswith("release-") or Path(previous).name != previous:
-                raise ValueError(f"Invalid delivery directory in {pointer}")
-            previous_crew = output / previous / crew_output.name
-            if previous_crew.is_file():
-                crew_output = previous_crew
-        if crew_output.is_file():
-            crew_name = crew_output.name
-            shutil.copyfile(crew_output, stage / crew_name)
-            crew_count = reuse_crew_archive(stage / crew_name)
-        elif all((root / file).is_file() for root in (external, builtin)
-                 for file in ("crew/catalog.json", "crew/voice/index.json")):
+        if all((root / file).is_file() for root in (external, builtin)
+               for file in ("crew/catalog.json", "crew/voice/index.json")):
             crew_name, crew_count = build_crew(stage, external, builtin, reference)
+        elif args.crew_archive:
+            crew_name, crew_count = copy_crew_archive(args.crew_archive, stage)
         else:
             print("Skipped crew ZIP since the local crew inputs are unavailable.", flush=True)
 
-        report = {"songs": len(directories), "song_file_counts": dict(totals), "song_archives": names,
+        report = {"songs": count, "song_file_counts": dict(totals), "song_archives": names,
                   "crew_archive": crew_name, "crew_files": crew_count}
         (stage / "s3v-report.json").write_bytes(encoded(report))
         print(json.dumps(report, ensure_ascii=False), flush=True)

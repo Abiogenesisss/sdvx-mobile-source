@@ -63,7 +63,7 @@ def main():
                 dirs, found = packer.incremental_songs(contents / "data/music", apk, requested)
                 if missing := requested - found:
                     print("No playable addition for IDs:", *sorted(missing), flush=True)
-                names, _ = packer.build_songs(stage, dirs, False)
+                names, _, _ = packer.build_songs(stage, dirs, False)
             else:
                 from imageio_ffmpeg import get_ffmpeg_exe
 
