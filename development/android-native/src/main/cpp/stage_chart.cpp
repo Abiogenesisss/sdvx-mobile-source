@@ -18,6 +18,7 @@ namespace {
 // StageLaser positions already include the range transform.
 constexpr float knobTolerance = .125f;
 constexpr double contactGraceMs = 40, matchedDirectionMs = 80;
+constexpr double rotaryHistoryMs = 1000. / 12; // Retained controller sample history in ms.
 constexpr double cursorPreviewMs = 350; // Visual lead observed before the right phrase in the cabinet capture.
 constexpr int tabFractionBits = 20, tabControlBits = tabFractionBits + 8;
 constexpr uint32_t tabFractionMask = (1u << tabFractionBits) - 1;
@@ -67,7 +68,7 @@ StageChart::StageChart(const nlohmann::json& source, bool mirror, bool excessive
     stats_.ultra = ultra && !permissive_;
     stats_.excessive = (excessive || ultra) && !permissive_;
     stats_.gauge = permissive_ ? permissiveRate : stats_.excessive ? 1.0 : 0.0;
-    knobs_[1].position = 1;
+    knobs_[1].position = knobs_[1].display.position = 1;
 
     if (const auto it = source.find("tempo_map"); it != source.end()) {
         for (const auto& row : *it) {
@@ -225,12 +226,12 @@ StageChart::StageChart(const nlohmann::json& source, bool mirror, bool excessive
                 if (name == "TotalGaugeMag") fields >> gaugeMultiplier;
             }
         }
-        const auto load = [&](const char* name, size_t rowsPerSlot, std::vector<Preset>& presets) {
+        const auto load = [&](const char* name, std::vector<Preset>& presets) {
             const auto section = sections->find(name);
             if (section == sections->end()) return;
-            for (size_t index = 0; index < section->size(); index += rowsPerSlot) {
+            for (const auto& row : *section) {
                 Preset preset{};
-                const auto& line = (*section)[index].get_ref<const std::string&>();
+                const auto& line = row.get_ref<const std::string&>();
                 const char* field = line.c_str();
                 for (float& parameter : preset) {
                     char* end;
@@ -241,11 +242,11 @@ StageChart::StageChart(const nlohmann::json& source, bool mirror, bool excessive
                 presets.push_back(preset);
             }
         };
-        // FXBUTTON stores two rows per slot. The mobile DSP currently consumes the first.
-        load("FXBUTTON EFFECT INFO", 2, buttonPresets_);
-        load("TAB EFFECT INFO", 1, tabPresets_);
+        load("FXBUTTON EFFECT INFO", buttonPresets_);
+        if (buttonPresets_.size() % 2) buttonPresets_.emplace_back();
+        load("TAB EFFECT INFO", tabPresets_);
         std::vector<Preset> assignments;
-        load("TAB PARAM ASSIGN INFO", 1, assignments);
+        load("TAB PARAM ASSIGN INFO", assignments);
         tabAssignments_.resize(tabPresets_.size());
         // 1806c2c50 looks up the two parameter rows under the laser filter ID minus two.
         for (size_t i = 0; i < assignments.size(); ++i) {
@@ -447,49 +448,62 @@ StageChart::StageChart(const nlohmann::json& source, bool mirror, bool excessive
         const double end = hold ? tail->at("time_ms").get<double>() : time;
         const int effect = button >= 4 ? value(fields, 1) : 0;
         const size_t id = notes.size();
-        StageNote note{button, time, end, effect, hold ? 0 : effect, 1, 0, hold};
-        if (hold && effect >= 2 && static_cast<size_t>(effect - 2) < buttonPresets_.size()) {
-            const auto& p = buttonPresets_[effect - 2];
-            const int type = static_cast<int>(p[0]);
+        StageNote note{button, time, end, effect, hold ? 0 : effect, hold};
+        if (hold && effect >= 2 && static_cast<size_t>(effect - 2) < buttonPresets_.size() / 2) {
+            const auto slot = static_cast<size_t>(effect - 2) * 2;
             const double beatFrames = stageSampleRate * 60 / bpmAt(time);
-            double beats = 1;
-            switch (type) {
-                case 1: case 8: {
-                    const int divisions = std::clamp(static_cast<int>(p[1]), 1, 32);
-                    const double periodBeats = p[3];
-                    const int period = static_cast<int>(std::clamp(periodBeats * beatFrames, .1 * stageSampleRate, 8. * stageSampleRate));
-                    note.cycle = period / divisions;
-                    // 1806bd2f0 aligns Retrigger to the active tempo/meter grid.
-                    // RetriggerEx instead takes a lookback in beats (1806c03b0).
-                    if (type == 1) {
-                        const auto meter = std::prev(std::upper_bound(meterStarts.begin(), meterStarts.end(), tick));
-                        const auto& tempo = tempoAt(time);
-                        const auto origin = std::max(tempo.time, timeAt(*meter));
-                        const int beatsPerMeasure = meterNumerators[meter - meterStarts.begin()];
-                        const auto inMeasure = (frameAt(time) - frameAt(origin))
-                            % std::max<int64_t>(1, static_cast<int64_t>(beatFrames * beatsPerMeasure));
-                        const int lead = static_cast<int>(inMeasure % std::max<int64_t>(1, std::llround(periodBeats * beatFrames)));
-                        if (lead <= period - 512. * stageSampleRate / 44100) note.fxLeadFrames = lead;
-                    } else {
-                        note.fxLeadFrames = static_cast<int>(beatFrames * p[7]);
+            for (size_t row = 0; row < note.fx.size(); ++row) {
+                const auto& p = buttonPresets_[slot + row];
+                auto& timing = note.fx[row];
+                const int type = static_cast<int>(p[0]);
+                double beats = 1;
+                switch (type) {
+                    case 1: case 8: {
+                        const int divisions = std::clamp(static_cast<int>(p[1]), 1, 32);
+                        const double periodBeats = p[3];
+                        const int period = static_cast<int>(std::clamp(periodBeats * beatFrames, .1 * stageSampleRate, 8. * stageSampleRate));
+                        timing.cycle = period / divisions;
+                        // 1806bd2f0 aligns Retrigger to the active tempo/meter grid.
+                        // RetriggerEx instead takes a lookback in beats (1806c03b0).
+                        if (type == 1) {
+                            const auto meter = std::prev(std::upper_bound(meterStarts.begin(), meterStarts.end(), tick));
+                            const auto& tempo = tempoAt(time);
+                            const auto origin = std::max(tempo.time, timeAt(*meter));
+                            const int beatsPerMeasure = meterNumerators[meter - meterStarts.begin()];
+                            const auto inMeasure = (frameAt(time) - frameAt(origin))
+                                % std::max<int64_t>(1, static_cast<int64_t>(beatFrames * beatsPerMeasure));
+                            const int lead = static_cast<int>(inMeasure % std::max<int64_t>(1, std::llround(periodBeats * beatFrames)));
+                            if (lead <= period - 512. * stageSampleRate / 44100) timing.lead = lead;
+                        } else {
+                            timing.lead = static_cast<int>(beatFrames * p[7]);
+                        }
+                        break;
                     }
-                    break;
+                    case 2: beats = p[3]; break;
+                    case 3: {
+                        // 1806c0d10 derives the LFO rate from the meter, BPM and VOX multiplier.
+                        const auto meter = std::prev(std::upper_bound(meterStarts.begin(), meterStarts.end(), tick));
+                        const int beatsPerMeasure = meterNumerators[meter - meterStarts.begin()];
+                        beats = 2 * beatsPerMeasure / std::max(.01f, p[3]);
+                        break;
+                    }
+                    case 5: beats = p[2]; break;
+                    case 6: beats = 1 / p[6]; break;
                 }
-                case 2: beats = p[3]; break;
-                case 3: {
-                    // 1806c0d10 derives the LFO rate from the meter, BPM and VOX multiplier.
-                    const auto meter = std::prev(std::upper_bound(meterStarts.begin(), meterStarts.end(), tick));
-                    const int beatsPerMeasure = meterNumerators[meter - meterStarts.begin()];
-                    beats = 2 * beatsPerMeasure / std::max(.01f, p[3]);
-                    break;
+                if (type != 1 && type != 8) {
+                    timing.cycle = std::max(1, static_cast<int>(beats * beatFrames));
                 }
-                case 5: beats = p[2]; break;
-                case 6: beats = 1 / p[6]; break;
+                timing.mix = std::clamp(p[type == 1 || type == 8 ? 2 : type == 6 ? 3 : 1], 0.f, 100.f) * .01f;
             }
-            if (type != 1 && type != 8) {
-                note.cycle = std::max(1, static_cast<int>(beats * beatFrames));
+            const int second = static_cast<int>(buttonPresets_[slot + 1][0]);
+            // These effects read earlier samples. Row two reads row one's output.
+            note.storeIntermediate = buttonPresets_[slot][0] != 0 &&
+                (second == 1 || second == 3 || second == 4 || second == 7 || second == 8 || second == 10);
+            if (note.storeIntermediate) {
+                auto& pcm = intermediatePcm_[button - 4].frames;
+                const auto frames = static_cast<size_t>(frameAt(end) - frameAt(time));
+                if (frames > pcm.size()) pcm.resize(frames);
             }
-            note.mix = std::clamp(p[type == 1 || type == 8 ? 2 : type == 6 ? 3 : 1], 0.f, 100.f) * .01f;
         } else if (hold) {
             note.preset = 0;
         }
@@ -663,8 +677,9 @@ bool StageChart::holding(int index) const {
     return button.nextHold < button.holds.size() && notes[button.holds[button.nextHold]].active;
 }
 
-const StageLaser* StageChart::currentLaser(const Knob& knob) const {
-    return knob.nextLaser < knob.lasers.size() ? &lasers[knob.lasers[knob.nextLaser]] : nullptr;
+const StageLaser* StageChart::currentLaser(int side, const CursorState& state) const {
+    const auto& lane = knobs_[side].lasers;
+    return state.nextLaser < lane.size() ? &lasers[lane[state.nextLaser]] : nullptr;
 }
 
 StageChart::TiltTarget StageChart::tiltTarget(double time) const {
@@ -700,8 +715,8 @@ StageChart::TiltTarget StageChart::tiltTarget(double time) const {
 }
 
 std::optional<float> StageChart::cursorForDraw(int side, double time) const {
-    const auto& knob = knobs_[side];
-    const auto* laser = currentLaser(knob);
+    const auto& knob = knobs_[side].display;
+    const auto* laser = currentLaser(side, knob);
     if (knob.entered) {
         // 18047addc draws connected cursors on the visual chart clock.
         // Keep the cursor in the segment reached by the judgment clock.
@@ -730,7 +745,7 @@ void StageChart::publishHold(int button, const Button& state, const StageNote* h
     holds_[button - 4].store(index, std::memory_order_relaxed);
 }
 
-StageChart::KnobAudio StageChart::tabControl(int side, const Knob& knob, const StageLaser* laser, double time) const {
+StageChart::KnobAudio StageChart::tabControl(int side, const CursorState& knob, const StageLaser* laser, double time) const {
     if (!laser || !knob.active || laser->start.time > time) return {};
     const int id = laser->start.filter;
     const auto inward = [&](float x) {
@@ -772,8 +787,8 @@ void StageChart::publishTabs(double time) {
 }
 
 int StageChart::laserMaterial(const StageLaser& laser) const {
-    const auto& knob = knobs_[laser.side];
-    const auto* current = currentLaser(knob);
+    const auto& knob = knobs_[laser.side].display;
+    const auto* current = currentLaser(laser.side, knob);
     if (!knob.entered || advancedTo_ < laser.start.sectionStart ||
         current->start.sectionStart != laser.start.sectionStart) return 0;
     // Sustained contact lights every segment of the current section.
@@ -826,89 +841,123 @@ void StageChart::releaseButton(int index, double time) {
 void StageChart::clearInputs(double time) {
     advance(time);
     for (int index = 0; index < 6; ++index) releaseButton(index, time);
-    for (auto& knob : knobs_) {
+    for (int side = 0; side < 2; ++side) {
+        auto& knob = knobs_[side];
+        advanceKnob(side, knob, knob.confirmedAt, advancedTo_, true);
+        knob.confirmedAt = advancedTo_;
+        knob.fractionalCounts = 0;
+        knob.inputAt = advancedTo_;
         knob.heldDirection = 0;
         knob.directionUntil = advancedTo_;
         knob.active = false;
+        knob.display = knob;
     }
+    flushLaserResults();
     knobAudio_ = {};
     pendingEq_.clear();
     queuedEq_ = liveEq_ = 0;
     tabControls_.store(0, std::memory_order_relaxed);
 }
 
-const StageLaser* StageChart::rotate(int side, float delta, double time) {
-    if (delta == 0) return nullptr;
-    advance(time);
+const StageLaser* StageChart::matchSlam(int side, int direction, double time) {
     auto& knob = knobs_[side];
-    if (!knob.entered) return nullptr;
-    const auto* laser = currentLaser(knob);
-    const int direction = delta > 0 ? 1 : -1;
+    const auto* current = currentLaser(side, knob);
+    if (!knob.entered || !current) return nullptr;
+    const auto* next = knob.nextLaser + 1 < knob.lasers.size() ? &lasers[knob.lasers[knob.nextLaser + 1]] : nullptr;
+    Checkpoint* outgoing = nullptr;
     while (knob.nextSlam < knob.slams.size() && checks_[knob.slams[knob.nextSlam]].resolved) ++knob.nextSlam;
-    Checkpoint* best = nullptr;
-    double closest = std::numeric_limits<double>::infinity();
     for (size_t i = knob.nextSlam; i < knob.slams.size(); ++i) {
-        auto& candidate = checks_[knob.slams[i]];
-        if (time < candidate.time + windows_[LaserSlam].front().seconds * 1000.0) break;
-        const double distance = std::abs(time - candidate.time);
-        const auto& laser = lasers[candidate.object];
-        if (!candidate.resolved && laser.direction() == direction && time < candidate.deadline && distance < closest &&
-            std::abs(knob.position - laser.start.position) < knobTolerance) {
-            best = &candidate;
-            closest = distance;
+        const size_t index = knob.slams[i];
+        auto& check = checks_[index];
+        if (time < check.time + windows_[LaserSlam].front().seconds * 1000.) break;
+        auto& hit = lasers[check.object];
+        if (&hit == current && !check.resolved) outgoing = &check;
+        if (check.resolved || time >= check.deadline || hit.direction() != direction) continue;
+        // An independent head starts with its own cursor. If the outgoing tail is
+        // still waiting for the opposite turn, it must not swallow this input.
+        const bool incomingHead = next == &hit && hit.start.startsPhrase && current->slam() &&
+                                  time >= hit.start.time;
+        if (!incomingHead && (hit.start.sectionStart != current->start.sectionStart ||
+            std::abs(knob.position - hit.start.position) >= knobTolerance)) continue;
+        if (incomingHead && outgoing && !outgoing->queued) {
+            // Settle the older note first even if the next turn has already arrived.
+            pendingResults_.push_back({outgoing, 0, LaserObject, true});
+            outgoing->queued = true;
         }
-    }
-    if (best) {
-        auto& hit = lasers[best->object];
-        best->resolved = true;
-        record(judgmentCritical, LaserObject, true);
-        if (advancedTo_ < hit.start.time) {
-            hit.pendingSnap = true;
-            return &hit;
+        check.resolved = hit.slamHit = true;
+        if (!check.queued) record(judgmentCritical, LaserObject, true);
+        if (incomingHead) {
+            advanceKnob(side, knob, time, time, true);
+        } else if (time >= hit.start.time) {
+            knob.active = true;
+            knob.position = hit.end.position;
+            knob.heldDirection = 0;
+            knob.directionUntil = time;
         }
-        knob.active = true;
-        knob.position = hit.end.position;
-        knob.heldDirection = 0;
-        knob.directionUntil = advancedTo_;
-        knobAudio_[side] = tabControl(side, knob, &hit, advancedTo_);
-        publishTabs(advancedTo_);
         return &hit;
     }
-    if (time < laser->start.time) return nullptr;
-    const float target = laser->slam() ? laser->start.position : laser->positionAt(tickAt(advancedTo_));
-    const float moved = clampKnob(knob.position + delta / RotaryUnitsPerLane, laser->range());
-    if (laser->slam()) {
-        knob.position = moved;
-        knob.active = false;
-    } else {
-        const int chartDirection = laser->direction();
-        const bool holdingDirection = advancedTo_ < knob.directionUntil;
-        if (!holdingDirection || direction == chartDirection) knob.heldDirection = direction;
-
-        const bool beforeTurn = laser->turnAssistAt && advancedTo_ >= *laser->turnAssistAt &&
-                                advancedTo_ < laser->end.time;
-        if (knob.active && (!chartDirection || beforeTurn)) {
-            // 18047c867: keep contact and take the raw direction during the approach to the turn.
-            knob.position = target;
-            knob.heldDirection = direction;
-            knob.directionUntil = time + contactGraceMs;
-        } else if (holdingDirection && !knob.heldDirection) {
-            knob.position = target;
-        } else if (chartDirection && knob.heldDirection == chartDirection) {
-            // 18047c66a: an attached cursor follows, and an approaching cursor stops at the line.
-            const bool crosses = (target - knob.position) * direction > 0 && (moved - target) * direction >= 0;
-            knob.position = knob.active || crosses ? target : moved;
-            if (direction == chartDirection && std::abs(knob.position - target) < knobTolerance)
-                knob.directionUntil = time + matchedDirectionMs;
-        } else {
-            knob.position = moved;
-        }
-        knob.active = std::abs(knob.position - target) < knobTolerance;
-    }
-    if (knob.active) markLaserContact(knob, advancedTo_, advancedTo_, false);
-    knobAudio_[side] = tabControl(side, knob, laser, advancedTo_);
-    publishTabs(advancedTo_);
     return nullptr;
+}
+
+const StageLaser* StageChart::rotate(int side, float delta, double time, bool discreteCounts) {
+    auto& knob = knobs_[side];
+    if (autoPlay_ || time < knob.confirmedAt) return nullptr;
+    if (time > advancedTo_) advance(time);
+    advanceKnob(side, knob, knob.confirmedAt, time, true);
+    knob.confirmedAt = time;
+    float counts = delta;
+    if (delta != 0 && discreteCounts) {
+        if (time - knob.inputAt > rotaryHistoryMs) knob.fractionalCounts = 0;
+        knob.inputAt = time;
+        knob.fractionalCounts += delta;
+        counts = std::trunc(knob.fractionalCounts);
+        knob.fractionalCounts -= counts;
+    }
+    const int direction = (counts > 0) - (counts < 0);
+    const auto* hit = direction ? matchSlam(side, direction, time) : nullptr;
+    const auto* laser = currentLaser(side, knob);
+    if (!hit && counts && knob.entered && time >= laser->start.time && time <= laser->cursorEnd) {
+        const float target = laser->slam() ? laser->start.position : laser->positionAt(tickAt(time));
+        // The cabinet adds dial travel in normalized coordinates (18047c808),
+        // then scales the cursor for display (18043e38f). Touch is already in lane space.
+        const float range = laser->range();
+        const float travel = (counts / RotaryUnitsPerLane) * (discreteCounts ? range : 1.f);
+        const float moved = clampKnob(knob.position + travel, range);
+        if (laser->slam()) {
+            knob.position = moved;
+            knob.active = false;
+        } else {
+            const int chartDirection = laser->direction();
+            const bool holdingDirection = time < knob.directionUntil;
+            if (!holdingDirection || direction == chartDirection) knob.heldDirection = direction;
+
+            const bool beforeTurn = laser->turnAssistAt && time >= *laser->turnAssistAt && time < laser->end.time;
+            if (knob.active && (!chartDirection || beforeTurn)) {
+                // 18047c867: keep contact and take the raw direction during the approach to the turn.
+                knob.position = target;
+                knob.heldDirection = direction;
+                knob.directionUntil = time + contactGraceMs;
+            } else if (holdingDirection && !knob.heldDirection) {
+                knob.position = target;
+            } else if (chartDirection && knob.heldDirection == chartDirection) {
+                // 18047c66a: an attached cursor follows, and an approaching cursor stops at the line.
+                const bool crosses = (target - knob.position) * direction > 0 && (moved - target) * direction >= 0;
+                knob.position = knob.active || crosses ? target : moved;
+                if (direction == chartDirection && std::abs(knob.position - target) < knobTolerance)
+                    knob.directionUntil = time + matchedDirectionMs;
+            } else {
+                knob.position = moved;
+            }
+            knob.active = std::abs(knob.position - target) < knobTolerance;
+        }
+        if (knob.active) markLaserContact(knob, time, time, false);
+    }
+    knob.display = knob;
+    knobAudio_[side] = time < advancedTo_ ? advanceKnob(side, knob.display, time, advancedTo_, false)
+                                          : tabControl(side, knob, laser, time);
+    publishTabs(advancedTo_);
+    flushLaserResults();
+    return hit;
 }
 
 void StageChart::markLaserContact(Knob& knob, double from, double to, bool following) {
@@ -920,24 +969,36 @@ void StageChart::markLaserContact(Knob& knob, double from, double to, bool follo
     for (size_t i = knob.nextTrack; i < knob.tracks.size(); ++i) {
         auto& check = checks_[knob.tracks[i]];
         const double start = std::max(from, check.time + early);
-        const double end = std::min(to, check.deadline);
+        // The first MISS boundary is exclusive, including a contact acquired by an input at that instant.
+        const double end = std::min(to, std::nextafter(check.deadline, -std::numeric_limits<double>::infinity()));
         if (check.time + early > to) break;
-        if (check.contacted || check.object != object || start > end) continue;
-        const float a = laser.positionAt(tickAt(start)), b = laser.positionAt(tickAt(end));
-        check.contacted = following || (knob.position > std::min(a,b) - knobTolerance &&
-                                         knob.position < std::max(a,b) + knobTolerance);
+        if (check.contacted || start > end ||
+            lasers[check.object].start.sectionStart != laser.start.sectionStart) continue;
+        double contact = std::clamp(check.time, start, end);
+        if (!following && std::abs(knob.position - laser.positionAt(tickAt(contact))) >= knobTolerance) {
+            const float a = laser.positionAt(tickAt(start)), b = laser.positionAt(tickAt(end));
+            if (a == b || knob.position <= std::min(a,b) - knobTolerance ||
+                          knob.position >= std::max(a,b) + knobTolerance) continue;
+            const double p = (std::clamp(knob.position, std::min(a,b), std::max(a,b)) - laser.start.position) /
+                             (laser.end.position - laser.start.position);
+            contact = std::clamp(timeAt(std::lerp(double(laser.start.tick), double(laser.end.tick), p)), start, end);
+        }
+        if (contact <= knob.consumedContact) continue;
+        knob.consumedContact = contact;
+        check.contacted = true;
     }
 }
 
-StageChart::KnobAudio StageChart::advanceKnob(int side, double from, double to) {
-    auto& knob = knobs_[side];
-    const auto* laser = currentLaser(knob);
+StageChart::KnobAudio StageChart::advanceKnob(int side, CursorState& knob, double from, double to, bool judging) {
+    const auto& lane = knobs_[side].lasers;
+    const auto* laser = currentLaser(side, knob);
     while (laser) {
         // The cabinet's cursor waits for the next phrase packet (18047bf40).
         // Arm the new phrase within the chart's early slam window.
         const double arm = laser->start.time + (laser->start.startsPhrase ? windows_[LaserSlam].front().seconds * 1000.0 : 0.);
         if (to < arm) break;
-        if (!knob.entered) {
+        const bool entering = !knob.entered;
+        if (entering) {
             knob.entered = true;
             if (laser->start.startsPhrase) {
                 knob.position = laser->start.position;
@@ -947,12 +1008,11 @@ StageChart::KnobAudio StageChart::advanceKnob(int side, double from, double to) 
                 knob.directionUntil = laser->slam() ? laser->start.time : laser->start.time + contactGraceMs;
             }
         }
-        if (laser->pendingSnap && to >= laser->start.time) {
+        if (laser->slamHit && to >= laser->start.time && (entering || from < laser->start.time)) {
             knob.position = laser->end.position;
             knob.active = true;
             knob.heldDirection = 0;
             knob.directionUntil = laser->start.time;
-            lasers[knob.lasers[knob.nextLaser]].pendingSnap = false;
         }
         const double start = std::max(from, laser->start.time);
         const double end = std::min(to, laser->end.time);
@@ -974,9 +1034,9 @@ StageChart::KnobAudio StageChart::advanceKnob(int side, double from, double to) 
                     followEnd = std::clamp(knob.directionUntil, first, last);
                     if (followEnd > first) knob.position = laser->positionAt(tickAt(followEnd));
                 }
-                if (followEnd > first) markLaserContact(knob, first, followEnd, true);
+                if (judging && followEnd > first) markLaserContact(knobs_[side], first, followEnd, true);
                 // Check the swept interval after follow expires, including contacts between frames.
-                markLaserContact(knob, followEnd, last, false);
+                if (judging) markLaserContact(knobs_[side], followEnd, last, false);
             };
             double first = start;
             if (laser->turnAssistAt && start <= *laser->turnAssistAt && from < *laser->turnAssistAt &&
@@ -1001,22 +1061,28 @@ StageChart::KnobAudio StageChart::advanceKnob(int side, double from, double to) 
                 knob.corner = {laser->start.time, target, laser->direction()};
             knob.direction = laser->direction();
         }
-        const bool phraseTail = knob.nextLaser + 1 == knob.lasers.size() ||
-            lasers[knob.lasers[knob.nextLaser + 1]].start.startsPhrase;
+        const auto* next = knob.nextLaser + 1 < lane.size() ? &lasers[lane[knob.nextLaser + 1]] : nullptr;
+        const bool phraseTail = !next || next->start.startsPhrase;
         double retire = phraseTail ? laser->cursorEnd : laser->end.time;
-        if (autoPlay_ && phraseTail && knob.nextLaser + 1 < knob.lasers.size())
-            retire = std::min(retire, lasers[knob.lasers[knob.nextLaser + 1]].start.time);
-        // A turn at the exact corner belongs to the incoming direction. Slam and
-        // phrase boundaries still accept their existing late judgments.
-        const bool keepBoundary = !autoPlay_ && (phraseTail || laser->slam() ||
-            lasers[knob.lasers[knob.nextLaser + 1]].slam());
+        bool keepBoundary = !autoPlay_ && (phraseTail || laser->slam() || next->slam());
+        if (phraseTail && next && (autoPlay_ || laser->slamHit || next->slamHit || !laser->slam() || !next->slam())) {
+            // An unresolved terminal slam still owns its late window. Once hit,
+            // it can hand over to the next head slam at that head's own opening.
+            const double handoff = laser->slamHit && next->slam()
+                ? std::max(laser->end.time, next->start.time + windows_[LaserSlam].front().seconds * 1000.)
+                : next->start.time;
+            if (handoff <= retire) {
+                retire = handoff;
+                keepBoundary = false;
+            }
+        }
         if (to < retire || (to == retire && keepBoundary)) break;
         // 18047c0a1: the exit animation belongs to the retiring phrase.
         if (phraseTail && knob.active) knob.exit = {retire, knob.position};
         from = std::max(from, laser->end.time);
         knob.entered = false;
         ++knob.nextLaser;
-        laser = currentLaser(knob);
+        laser = currentLaser(side, knob);
     }
     if (!knob.entered) {
         knob.active = false;
@@ -1033,7 +1099,16 @@ void StageChart::advance(double time) {
         autoFeedback_.samples.clear();
         autoFeedback_.slams.clear();
     }
-    for (int side = 0; side < 2; ++side) knobAudio_[side] = advanceKnob(side, advancedTo_, time);
+    for (int side = 0; side < 2; ++side) {
+        auto& knob = knobs_[side];
+        // A delivered HID report confirms this axis immediately. Between reports,
+        // keep the cursor at the sample clock and project a copy for display/audio.
+        const double confirmed = std::max(knob.confirmedAt, autoPlay_ ? time : time - rotaryHistoryMs);
+        const auto audio = advanceKnob(side, knob, knob.confirmedAt, confirmed, true);
+        knob.confirmedAt = confirmed;
+        knob.display = knob;
+        knobAudio_[side] = confirmed < time ? advanceKnob(side, knob.display, confirmed, time, false) : audio;
+    }
     publishTabs(time);
     advancedTo_ = time;
     for (auto& button : buttons_) {
@@ -1058,6 +1133,7 @@ void StageChart::advance(double time) {
         if (check.scores && result != 0)
             record(result, check.type >= Track ? LaserObject : HoldObject, check.type == Slam);
     }
+    flushLaserResults();
     for (int i = 0; i < 6; ++i) {
         auto& button = buttons_[i];
         while (button.nextHold < button.holds.size()) {
@@ -1111,12 +1187,38 @@ int StageChart::judge(Checkpoint& check) {
         }
         return held > (end - start) * .75 ? judgmentCritical : judgmentMiss;
     }
-    if (check.resolved) return 0;
+    if (check.resolved || check.queued) return 0;
+    if (!check.contacted && knobs_[lasers[check.object].side].confirmedAt < check.deadline) {
+        pendingResults_.push_back({&check, 0, LaserObject, check.type == Slam});
+        check.queued = true;
+        return 0;
+    }
     check.resolved = true;
     return check.type == Track && check.contacted ? judgmentCritical : judgmentMiss;
 }
 
+void StageChart::flushLaserResults() {
+    while (!pendingResults_.empty()) {
+        const auto entry = pendingResults_.front();
+        int result = entry.result;
+        if (entry.waiting) {
+            const auto& knob = knobs_[lasers[entry.waiting->object].side];
+            const bool hit = entry.waiting->resolved || entry.waiting->contacted;
+            if (!hit && knob.confirmedAt < entry.waiting->deadline) break;
+            result = hit ? judgmentCritical : judgmentMiss;
+            entry.waiting->resolved = true;
+        }
+        applyResult(result, entry.kind, entry.slam);
+        pendingResults_.pop_front();
+    }
+}
+
 void StageChart::record(int result, Kind kind, bool slam) {
+    if (pendingResults_.empty()) applyResult(result, kind, slam);
+    else pendingResults_.push_back({nullptr, result, kind, slam});
+}
+
+void StageChart::applyResult(int result, Kind kind, bool slam) {
     ++results_[kind][result];
     const bool chip = kind == ChipObject;
     const bool hit = result >= 2 && result <= 8;
@@ -1227,7 +1329,7 @@ void StageChart::processAudio(float* samples, int frames, int64_t firstFrame, st
         float mix = 0, gain = 1;
         Biquad filter{};
     };
-    std::array<HoldEffect, 2> holds;
+    std::array<HoldEffect, 4> holds;
     std::array<TabEffect, 2> tabs;
     const auto snapshot = tabControls_.load(std::memory_order_relaxed);
     std::array<uint32_t, 2> controls{static_cast<uint32_t>(snapshot) & tabControlMask,
@@ -1271,47 +1373,56 @@ void StageChart::processAudio(float* samples, int frames, int64_t firstFrame, st
     bool active = live;
     for (int side = 0; side < 2; ++side) {
         const int index = holds_[side].load(std::memory_order_relaxed);
-        int wobble = -1;
-        if (index >= 0) {
-            const auto& note = notes[index];
-            const auto& p = buttonPresets_[note.preset - 2];
-            auto& effect = holds[side];
-            effect.parameters = &p;
-            effect.type = static_cast<int>(p[0]);
-            effect.cycle = note.cycle;
-            effect.start = frameAt(note.start);
-            effect.end = frameAt(note.end);
-            effect.mix = note.mix;
-            effect.lead = note.fxLeadFrames;
-            effect.note = index;
-            if (effect.type == 1 || effect.type == 8) {
-                effect.subdivisions = std::clamp(static_cast<int>(p[1]), 1, 32);
-                effect.onFrames = static_cast<int>(effect.cycle * std::clamp(p[5], .1f, 1.f));
-                effect.fadeFrames = static_cast<int>(effect.onFrames * std::clamp(p[6], 0.f, 1.f));
-                const float decay = std::clamp(p[4], .1f, 1.f);
-                effect.repeatGains[0] = 1;
-                for (int repeat = 1; repeat < effect.subdivisions; ++repeat)
-                    effect.repeatGains[repeat] = effect.repeatGains[repeat - 1] * decay;
-            } else if (effect.type == 2) {
-                effect.cycle = std::max(1, effect.cycle / std::clamp(static_cast<int>(p[2]), 1, 32));
-            } else if (effect.type == 3) {
-                effect.flangerDepth = std::clamp(p[5], 0.f, 4.f);
-                effect.flangerPasses = 1 + static_cast<int>(std::ceil(effect.flangerDepth));
-                effect.flangerDelay = std::clamp(p[2], .1f, 3.f) * (stageSampleRate * .001f);
-                effect.flangerSweep = std::clamp(p[4], 0.f, 100.f) * .01f;
-                effect.firstPassMix = effect.mix - (1 - effect.mix) * (effect.flangerPasses - 1 - effect.flangerDepth);
-            } else if (effect.type == 4) {
-                effect.stopFrames = static_cast<int>(std::clamp(p[3], .1f, 2.f) * stageSampleRate);
-            } else if (effect.type == 6) {
-                wobble = index;
+        for (int row = 0; row < 2; ++row) {
+            const int part = 2 * side + row;
+            int filterNote = -1;
+            if (index >= 0) {
+                const auto& note = notes[index];
+                const auto& p = buttonPresets_[2 * (note.preset - 2) + row];
+                auto& effect = holds[part];
+                effect.parameters = &p;
+                effect.type = static_cast<int>(p[0]);
+                effect.cycle = note.fx[row].cycle;
+                effect.start = frameAt(note.start);
+                effect.end = frameAt(note.end);
+                effect.mix = note.fx[row].mix;
+                effect.lead = note.fx[row].lead;
+                effect.note = index;
+                if (effect.type == 1 || effect.type == 8) {
+                    effect.subdivisions = std::clamp(static_cast<int>(p[1]), 1, 32);
+                    effect.onFrames = static_cast<int>(effect.cycle * std::clamp(p[5], .1f, 1.f));
+                    effect.fadeFrames = static_cast<int>(effect.onFrames * std::clamp(p[6], 0.f, 1.f));
+                    const float decay = std::clamp(p[4], .1f, 1.f);
+                    effect.repeatGains[0] = 1;
+                    for (int repeat = 1; repeat < effect.subdivisions; ++repeat)
+                        effect.repeatGains[repeat] = effect.repeatGains[repeat - 1] * decay;
+                } else if (effect.type == 2) {
+                    effect.cycle = std::max(1, effect.cycle / std::clamp(static_cast<int>(p[2]), 1, 32));
+                } else if (effect.type == 3) {
+                    effect.flangerDepth = std::clamp(p[5], 0.f, 4.f);
+                    effect.flangerPasses = 1 + static_cast<int>(std::ceil(effect.flangerDepth));
+                    effect.flangerDelay = std::clamp(p[2], .1f, 3.f) * (stageSampleRate * .001f);
+                    effect.flangerSweep = std::clamp(p[4], 0.f, 100.f) * .01f;
+                    effect.firstPassMix = effect.mix - (1 - effect.mix) * (effect.flangerPasses - 1 - effect.flangerDepth);
+                } else if (effect.type == 4) {
+                    effect.stopFrames = static_cast<int>(std::clamp(p[3], .1f, 2.f) * stageSampleRate);
+                } else if (effect.type == 6 || effect.type == 11 || effect.type == 12) {
+                    filterNote = index;
+                    if (effect.type != 6) {
+                        // Ordinary FX events have zero control endpoints (1802d9c20).
+                        // At position zero LP uses the second frequency, HP the first.
+                        const float hz = effect.type == 12 ? p[2] : p[3];
+                        effect.filter = coefficients(std::max(1.f, hz), std::max(.1f, p[4]), effect.type == 12);
+                    }
+                }
+                active |= effect.type != 0;
             }
-            active = true;
+            if (filterNote != activeFilterNotes_[part] || firstFrame != filterNextFrame_[part])
+                holdFilterHistory_[part] = {};
+            activeFilterNotes_[part] = filterNote;
+            filterNextFrame_[part] = firstFrame + frames;
+            if (holds[part].type != 3) flangerHistory_[part].note = -1;
         }
-        if (wobble != activeWobbleNotes_[side]) {
-            wobbleHistory_[side] = {};
-            activeWobbleNotes_[side] = wobble;
-        }
-        if (holds[side].type != 3) flangerHistory_[side].note = -1;
         const auto tab = controls[side];
         const auto id = ids[side];
         if (id != 0) {
@@ -1357,11 +1468,26 @@ void StageChart::processAudio(float* samples, int frames, int64_t firstFrame, st
         const int64_t frame = firstFrame + i;
         for (int channel = 0; channel < 2; ++channel) {
             float sample = samples[i * 2 + channel];
-            for (int side = 0; side < 2; ++side) {
-                auto& hold = holds[side];
-                if (!hold.parameters || frame < hold.start || frame >= hold.end) continue;
+            for (size_t part = 0; part < holds.size(); ++part) {
+                auto& hold = holds[part];
+                if (!hold.type || frame < hold.start || frame >= hold.end) continue;
                 const auto& p = *hold.parameters;
                 const int64_t time = frame - hold.start;
+                auto& intermediate = intermediatePcm_[part / 2];
+                const bool readIntermediate = part % 2 && notes[hold.note].storeIntermediate;
+                if (readIntermediate) {
+                    if (channel == 0 && (intermediate.note != hold.note || intermediate.next != frame)) {
+                        intermediate.note = hold.note;
+                        intermediate.first = frame;
+                    }
+                    intermediate.frames[time][channel] = sample;
+                    if (channel == 1) intermediate.next = frame + 1;
+                }
+                const auto sourceSample = [&](int64_t at) {
+                    if (readIntermediate && at >= intermediate.first && at <= frame)
+                        return intermediate.frames[at - hold.start][channel];
+                    return pcm(at, channel);
+                };
                 const int64_t elapsed = time + hold.lead;
                 const auto phase = static_cast<int>(elapsed % hold.cycle);
                 const float fraction = static_cast<float>(phase) / hold.cycle;
@@ -1373,7 +1499,7 @@ void StageChart::processAudio(float* samples, int frames, int64_t firstFrame, st
                         const int repeat = static_cast<int>((elapsed / hold.cycle) % hold.subdivisions);
                         const float envelope = phase > hold.onFrames ? 0.f : hold.fadeFrames == 0 ? 1.f
                             : std::min(1.f, static_cast<float>(hold.onFrames - phase) / hold.fadeFrames);
-                        wet = envelope * hold.repeatGains[repeat] * pcm(frame - int64_t{repeat} * hold.cycle, channel);
+                        wet = envelope * hold.repeatGains[repeat] * sourceSample(frame - int64_t{repeat} * hold.cycle);
                         break;
                     }
                     case 2: {
@@ -1386,7 +1512,7 @@ void StageChart::processAudio(float* samples, int frames, int64_t firstFrame, st
                     case 3: {
                         // 1806d1080 uses interpolated delay taps a quarter LFO
                         // period apart in stereo and cascades the authored passes.
-                        auto& history = flangerHistory_[side];
+                        auto& history = flangerHistory_[part];
                         if (channel == 0 && (history.note != hold.note || history.next != frame)) {
                             history.first = frame;
                             history.note = hold.note;
@@ -1400,9 +1526,9 @@ void StageChart::processAudio(float* samples, int frames, int64_t firstFrame, st
                             auto& input = history.input[pass];
                             input[frame % FlangerHistory::frames][channel] = wet;
                             const int64_t at = frame - delayFrames;
-                            const float recent = at >= history.first ? input[at % FlangerHistory::frames][channel] : pcm(at, channel);
+                            const float recent = at >= history.first ? input[at % FlangerHistory::frames][channel] : sourceSample(at);
                             const float older = at - 1 >= history.first
-                                ? input[(at - 1) % FlangerHistory::frames][channel] : pcm(at - 1, channel);
+                                ? input[(at - 1) % FlangerHistory::frames][channel] : sourceSample(at - 1);
                             const float mix = pass == 0 ? hold.firstPassMix : hold.mix;
                             wet = std::lerp(wet, std::lerp(recent, older, delayFraction), mix);
                         }
@@ -1410,12 +1536,10 @@ void StageChart::processAudio(float* samples, int frames, int64_t firstFrame, st
                         if (channel == 1) history.next = frame + 1;
                         break;
                     }
-                    case 12: {
-                        const double lfo = .5 - .5 * std::cos(fraction * 2 * std::numbers::pi);
-                        const auto delay = 1 + static_cast<int>(lfo * 100);
-                        const float delayed = pcm(std::max<int64_t>(0, frame - delay), channel);
-                        wet = (sample + delayed) * .5f;
-                        break;
+                    case 11: case 12: {
+                        const float filtered = hold.filter.apply(sample, holdFilterHistory_[part][channel]);
+                        sample = std::lerp(sample, filtered, hold.mix) * (1 - .04f * std::max(.1f, p[4]));
+                        continue;
                     }
                     case 6: {
                         // NABLA 1806c6270 -> 1806d3150: the bundled Wobble presets
@@ -1428,7 +1552,7 @@ void StageChart::processAudio(float* samples, int frames, int64_t firstFrame, st
                             const double hz = low * std::pow(high / low, 1 - std::abs(2 * sweep - 1));
                             hold.filter = coefficients(hz, p[7], false);
                         }
-                        wet = hold.filter.apply(sample, wobbleHistory_[side][channel]);
+                        wet = hold.filter.apply(sample, holdFilterHistory_[part][channel]);
                         break;
                     }
                     case 4: {
@@ -1442,17 +1566,17 @@ void StageChart::processAudio(float* samples, int frames, int64_t firstFrame, st
                             // Invert the accumulated wait between source frames.
                             const auto source = std::min(time,
                                 1 + static_cast<int64_t>(2 * elapsed / (b + std::sqrt(b * b + 2 * slope * elapsed))));
-                            wet = pcm(hold.start + source, channel) * (1 - static_cast<float>(time) / hold.stopFrames);
+                            wet = sourceSample(hold.start + source) * (1 - static_cast<float>(time) / hold.stopFrames);
                         }
                         break;
                     }
                     case 10: {
                         const auto progress = static_cast<float>(time) / std::max<int64_t>(1, hold.end - hold.start);
-                        wet = pcm(hold.start + std::llround(time * (1 - progress * .5f)), channel) * (1 - progress);
+                        wet = sourceSample(hold.start + std::llround(time * (1 - progress * .5f))) * (1 - progress);
                         break;
                     }
                     case 5: wet = sample * std::min(1.f, static_cast<float>(phase) / std::max<int64_t>(1, frameAt(p[4] + p[5]))); break;
-                    case 7: wet = pcm(frame - phase % std::max(1, static_cast<int>(p[2])), channel); break;
+                    case 7: wet = sourceSample(frame - phase % std::max(1, static_cast<int>(p[2]))); break;
                 }
                 const bool usesAuthoredEnvelope = hold.type == 1 || hold.type == 2 || hold.type == 3 ||
                                                   hold.type == 4 || hold.type == 8;

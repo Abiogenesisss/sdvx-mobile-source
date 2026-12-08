@@ -41,11 +41,12 @@ struct StageScore {
 struct StageNote {
     int button;
     double start, end;
-    int preset, sample, cycle;
-    float mix;
+    int preset, sample;
     bool longNote, headJudged = false, active = false, judged = false;
     double holdGroupStart = 0;
-    int fxLeadFrames = 0;
+    struct FxTiming { int cycle = 1, lead = 0; float mix = 0; };
+    std::array<FxTiming, 2> fx{};
+    bool storeIntermediate = false;
 };
 
 struct LaserPoint {
@@ -64,7 +65,7 @@ struct StageLaser {
     int side;
     LaserPoint start, end;
     double cursorEnd;
-    bool pendingSnap = false;
+    bool slamHit = false;
     std::optional<double> turnAssistAt = std::nullopt;
     bool slam() const { return start.tick == end.tick && start.position != end.position; }
     float range() const;
@@ -110,17 +111,17 @@ public:
     void advance(double time);
     ButtonPress press(int button, double time);
     void release(int button, double time);
-    const StageLaser* rotate(int side, float delta, double time);
+    const StageLaser* rotate(int side, float delta, double time, bool discreteCounts = true);
     void clearInputs(double time);
     void processAudio(float* samples, int frames, int64_t firstFrame,
                       std::span<const int16_t> dryPcm);
 
-    float cursor(int side) const { return knobs_[side].position; }
+    float cursor(int side) const { return knobs_[side].display.position; }
     std::optional<float> cursorForDraw(int side, double time) const;
-    bool tracking(int side) const { return knobs_[side].active; }
+    bool tracking(int side) const { return knobs_[side].display.active; }
     TiltTarget tiltTarget(double time) const;
-    const LaserEffect& laserCorner(int side) const { return knobs_[side].corner; }
-    const LaserEffect& laserExit(int side) const { return knobs_[side].exit; }
+    const LaserEffect& laserCorner(int side) const { return knobs_[side].display.corner; }
+    const LaserEffect& laserExit(int side) const { return knobs_[side].display.exit; }
     int laserMaterial(const StageLaser& laser) const;
     bool holding(int button) const;
     int feedback(int button) const { return feedback_[button]; }
@@ -159,7 +160,7 @@ private:
         Check type;
         size_t object;
         double time, deadline;
-        bool scores = false, resolved = false, contacted = false;
+        bool scores = false, resolved = false, contacted = false, queued = false;
     };
     struct Button {
         std::vector<size_t> chips, holds;
@@ -174,15 +175,23 @@ private:
         int position = 0;
         bool authored = false;
     };
-    struct Knob {
-        std::vector<size_t> lasers, tracks, slams;
-        size_t nextLaser = 0, nextTrack = 0, nextSlam = 0;
+    struct CursorState {
+        size_t nextLaser = 0;
         float position = 0;
         bool entered = false, active = false;
         LaserEffect corner, exit;
         int direction = 0;
         int heldDirection = 0;
         double directionUntil = 0;
+    };
+    struct Knob : CursorState {
+        std::vector<size_t> lasers, tracks, slams;
+        size_t nextTrack = 0, nextSlam = 0;
+        CursorState display;
+        double confirmedAt = -1e10;
+        float fractionalCounts = 0;
+        double inputAt = -1e10;
+        double consumedContact = -1e10;
     };
     using Preset = std::array<float, 8>;
     struct TabAssignment { int parameter = 0; float from = 0, to = 0; };
@@ -191,15 +200,18 @@ private:
     int resultAt(Window table, double input, double object) const;
     Window chipWindow(const StageNote& note) const;
     StageNote* currentHold(Button& button);
-    const StageLaser* currentLaser(const Knob& knob) const;
-    KnobAudio advanceKnob(int side, double from, double to);
+    const StageLaser* currentLaser(int side, const CursorState& state) const;
+    KnobAudio advanceKnob(int side, CursorState& state, double from, double to, bool judging);
     void markLaserContact(Knob& knob, double from, double to, bool following);
+    const StageLaser* matchSlam(int side, int direction, double time);
+    void flushLaserResults();
     int judge(Checkpoint& checkpoint);
     void judgeChip(StageNote& note, int result);
     void record(int result, Kind kind, bool slam = false);
+    void applyResult(int result, Kind kind, bool slam);
     void setFeedback(int button, int result);
     void publishHold(int button, const Button& state, const StageNote* hold);
-    KnobAudio tabControl(int side, const Knob& knob, const StageLaser* laser, double time) const;
+    KnobAudio tabControl(int side, const CursorState& knob, const StageLaser* laser, double time) const;
     void publishTabs(double time);
     void releaseButton(int index, double time);
 
@@ -214,6 +226,8 @@ private:
     std::array<Button, 6> buttons_;
     std::array<Knob, 2> knobs_;
     std::vector<Checkpoint> checks_;
+    struct PendingResult { Checkpoint* waiting; int result; Kind kind; bool slam; };
+    std::deque<PendingResult> pendingResults_;
     std::array<std::array<int, 11>, 3> results_{};
     std::array<int, 6> feedback_{};
     std::array<unsigned, 6> feedbackSequence_{};
@@ -230,8 +244,16 @@ private:
         int reduction = 1;
     };
     std::vector<TabHistory> tabHistory_;
-    std::array<std::array<FilterHistory, 2>, 2> wobbleHistory_{};
-    std::array<int, 2> activeWobbleNotes_{-1, -1};
+    // Each FX button runs two serial effects with independent stereo state.
+    std::array<std::array<FilterHistory, 2>, 4> holdFilterHistory_{};
+    std::array<int, 4> activeFilterNotes_{-1, -1, -1, -1};
+    std::array<int64_t, 4> filterNextFrame_{};
+    struct IntermediatePcm {
+        std::vector<std::array<float, 2>> frames;
+        int note = -1;
+        int64_t first = 0, next = 0;
+    };
+    std::array<IntermediatePcm, 2> intermediatePcm_{};
     struct FlangerHistory {
         // The original delay is at most 6 ms, or 288 frames at 48 kHz.
         static constexpr int frames = 512;
@@ -239,7 +261,7 @@ private:
         int64_t first = 0, next = 0;
         int note = -1;
     };
-    std::array<FlangerHistory, 2> flangerHistory_{};
+    std::array<FlangerHistory, 4> flangerHistory_{};
     std::array<uint32_t, 2> activeTabIds_{};
     StageScore stats_;
     int totalChips_ = 0;

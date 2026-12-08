@@ -19,6 +19,7 @@ import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.Surface
 import android.view.SurfaceHolder
+import android.view.View
 import android.view.WindowInsets
 import android.widget.Toast
 import org.libsdl.app.SDLActivity
@@ -33,7 +34,8 @@ import java.time.LocalDate
 import javax.crypto.SecretKeyFactory
 import javax.crypto.spec.PBEKeySpec
 
-private external fun nativeRotary(x: Float, y: Float, ageMs: Long)
+private external fun nativeRotary(x: Float, y: Float, uptimeNs: Long)
+private external fun nativeKeyTimestamp(keyCode: Int, down: Boolean, uptimeNs: Long)
 private external fun nativeControllerInput(key: Int, value: Int, ageMs: Long)
 
 class SdvxActivity : SDLActivity(), InputManager.InputDeviceListener {
@@ -205,7 +207,6 @@ class SdvxActivity : SDLActivity(), InputManager.InputDeviceListener {
         if (controllerMode != 2 || event.deviceId != controllerDevice ||
             !event.isFromSource(InputDevice.SOURCE_JOYSTICK) || event.actionMasked != MotionEvent.ACTION_MOVE)
             return super.dispatchGenericMotionEvent(event)
-        val now = SystemClock.uptimeMillis()
         // NEMSYS X/Y are cyclic 8-bit positions. Convert wraparound to signed movement.
         for (i in 0..event.historySize) {
             val current = i == event.historySize
@@ -218,7 +219,7 @@ class SdvxActivity : SDLActivity(), InputManager.InputDeviceListener {
                     nativeRotary(
                         dx - 256f * kotlin.math.round(dx / 256f),
                         dy - 256f * kotlin.math.round(dy / 256f),
-                        now - if (current) event.eventTime else event.getHistoricalEventTime(i)
+                        event.sampleTimeNs(if (current) event.historySize else i)
                     )
             }
             previousX = x
@@ -299,7 +300,31 @@ class SdvxActivity : SDLActivity(), InputManager.InputDeviceListener {
     }
 }
 
+private fun MotionEvent.sampleTimeNs(index: Int): Long {
+    if (Build.VERSION.SDK_INT >= 34)
+        return if (index == historySize) eventTimeNanos else getHistoricalEventTimeNanos(index)
+    return (if (index == historySize) eventTime else getHistoricalEventTime(index)) * 1_000_000L
+}
+
 private class RotarySurface(context: Context) : SDLSurface(context) {
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            // Captured relative mice use SOURCE_MOUSE_RELATIVE (class TRACKBALL).
+            requestUnbufferedDispatch(InputDevice.SOURCE_CLASS_TRACKBALL)
+        }
+    }
+
+    override fun onKey(v: View, keyCode: Int, event: KeyEvent): Boolean {
+        if (!event.isFromSource(InputDevice.SOURCE_KEYBOARD) || event.deviceId < 0)
+            return super.onKey(v, keyCode, event)
+        nativeKeyTimestamp(keyCode, event.action == KeyEvent.ACTION_DOWN, event.eventTime * 1_000_000L)
+        return try {
+            super.onKey(v, keyCode, event)
+        } finally {
+            nativeKeyTimestamp(0, false, 0)
+        }
+    }
     override fun surfaceCreated(holder: SurfaceHolder) {
         super.surfaceCreated(holder)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -312,7 +337,6 @@ private class RotarySurface(context: Context) : SDLSurface(context) {
         if (action != MotionEvent.ACTION_MOVE && action != MotionEvent.ACTION_HOVER_MOVE) {
             return super.onCapturedPointerEvent(event)
         }
-        val now = SystemClock.uptimeMillis()
         // Captured mouse events may batch several physical samples with distinct times.
         for (index in 0 until event.historySize) {
             val dx = event.getHistoricalAxisValue(MotionEvent.AXIS_RELATIVE_X, index)
@@ -321,7 +345,7 @@ private class RotarySurface(context: Context) : SDLSurface(context) {
             nativeRotary(
                 if (relativeAxes) dx else event.getHistoricalX(index),
                 if (relativeAxes) dy else event.getHistoricalY(index),
-                now - event.getHistoricalEventTime(index)
+                event.sampleTimeNs(index)
             )
         }
         val dx = event.getAxisValue(MotionEvent.AXIS_RELATIVE_X)
@@ -330,7 +354,7 @@ private class RotarySurface(context: Context) : SDLSurface(context) {
         nativeRotary(
             if (relativeAxes) dx else event.x,
             if (relativeAxes) dy else event.y,
-            now - event.eventTime
+            event.sampleTimeNs(event.historySize)
         )
         return true
     }

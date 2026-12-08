@@ -28,6 +28,20 @@ namespace {
 std::atomic<Uint32> rotaryEvent = 0;
 std::atomic<Uint32> controllerEvent = 0;
 ApplicationClock appClock;
+std::atomic<Uint64> inputEpochNs = 0;
+thread_local struct { int code; Uint32 type; Uint64 time; } hardwareKey{};
+
+Uint64 inputTicks(jlong uptimeNs) {
+    const auto epoch = inputEpochNs.load(std::memory_order_relaxed);
+    return epoch && uptimeNs > static_cast<jlong>(epoch) ? static_cast<Uint64>(uptimeNs) - epoch : 0;
+}
+
+bool SDLCALL timestampHardwareKey(void*, SDL_Event* event) {
+    // SDL's Android key translation runs synchronously on the dispatching UI thread.
+    if (hardwareKey.time && event->type == hardwareKey.type && event->key.raw == hardwareKey.code)
+        event->key.timestamp = hardwareKey.time;
+    return true;
+}
 
 class FramePerformance {
     void* library_ = nullptr;
@@ -299,10 +313,14 @@ int run(SDL_Window* window) {
     SDL_HideCursor();
     cabinet.setControllerMode(controllerMode);
     SDL_SetWindowRelativeMouseMode(window, controllerMode != ControllerMode::Joystick);
+    std::optional<Stage::InputClock> inputClock;
     auto dispatch = [&](GameInput input) {
         if (appClock.activity() != Activity::Active) return;
         if (stage) {
-            if (!cabinet.stageTransition() || input.type == GameInput::Type::FocusLost) stage->input(input);
+            if (!cabinet.stageTransition() || input.type == GameInput::Type::FocusLost) {
+                if (!inputClock) inputClock = stage->inputClock();
+                stage->input(input, *inputClock);
+            }
         } else cabinet.input(input);
     };
     auto rotary = [&](double time, float x, float y) {
@@ -311,6 +329,7 @@ int run(SDL_Window* window) {
     };
     while (running) {
         const auto frameStarted = std::chrono::steady_clock::now();
+        inputClock.reset();
         SDL_Event event;
         while (SDL_PollEvent(&event)) {
             const double time = appClock.eventTime(event.common.timestamp / 1000000.0);
@@ -600,18 +619,22 @@ int run(SDL_Window* window) {
 }
 
 extern "C" JNIEXPORT void JNICALL Java_local_sdvx_nativeport_SdvxActivityKt_nativeRotary(
-    JNIEnv*, jclass, jfloat x, jfloat y, jlong ageMs) {
+    JNIEnv*, jclass, jfloat x, jfloat y, jlong uptimeNs) {
     Uint32 type = sdvx::rotaryEvent.load(std::memory_order_relaxed);
     if (!type) return;
-    Uint64 now = SDL_GetTicksNS();
-    Uint64 age = Uint64(std::max<jlong>(0, ageMs)) * 1000000;
     SDL_Event event{};
     event.type = type;
-    event.user.timestamp = now - std::min(now, age);
+    event.user.timestamp = sdvx::inputTicks(uptimeNs);
     // User events have no window target. Store the two float samples without allocating.
     event.user.code = std::bit_cast<Sint32>(x);
     event.user.windowID = std::bit_cast<Uint32>(y);
     SDL_PushEvent(&event);
+}
+
+extern "C" JNIEXPORT void JNICALL Java_local_sdvx_nativeport_SdvxActivityKt_nativeKeyTimestamp(
+    JNIEnv*, jclass, jint key, jboolean down, jlong uptimeNs) {
+    sdvx::hardwareKey = {key, down ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP,
+                         uptimeNs ? sdvx::inputTicks(uptimeNs) : 0};
 }
 
 extern "C" JNIEXPORT void JNICALL Java_local_sdvx_nativeport_SdvxActivityKt_nativeControllerInput(
@@ -636,6 +659,10 @@ int main(int, char**) {
         SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "SDL init: %s", SDL_GetError());
         return 1;
     }
+    // SDL Android's performance counter and Android uptime both use CLOCK_MONOTONIC in ns.
+    const auto ticks = SDL_GetTicksNS();
+    sdvx::inputEpochNs.store(SDL_GetPerformanceCounter() - ticks, std::memory_order_relaxed);
+    SDL_SetEventFilter(sdvx::timestampHardwareKey, nullptr);
     if (!SDL_AddEventWatch(sdvx::queueLifecycleEvent, nullptr)) {
         SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "SDL lifecycle watch: %s", SDL_GetError());
         SDL_Quit();
@@ -680,6 +707,7 @@ int main(int, char**) {
     if (window) SDL_DestroyWindow(window);
     sdvx::rotaryEvent.store(0, std::memory_order_relaxed);
     sdvx::controllerEvent.store(0, std::memory_order_relaxed);
+    sdvx::inputEpochNs.store(0, std::memory_order_relaxed);
     SDL_Quit();
     return status;
 }

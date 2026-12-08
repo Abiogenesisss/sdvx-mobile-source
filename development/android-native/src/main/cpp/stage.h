@@ -27,7 +27,10 @@ public:
     void update(double nowMs);
     void draw(double nowMs);
     bool prepareGraphics();
-    void input(const GameInput& event);
+    struct InputClock { double applicationMs, musicMs; };
+    InputClock inputClock() const;
+    void input(const GameInput& event, InputClock clock);
+    void input(const GameInput& event) { input(event, inputClock()); }
     void setTouchControls(bool enabled, double now);
     void releaseGraphics();
     void restoreGraphics();

@@ -1974,14 +1974,19 @@ void Stage::setTouchControls(bool enabled, double now) {
     s.touchControls = enabled && !s.options.autoPlay;
 }
 
-void Stage::input(const GameInput& event) {
+Stage::InputClock Stage::inputClock() const {
+    const double now = applicationTime();
+    return {now, impl_->chartTime(now)};
+}
+
+void Stage::input(const GameInput& event, InputClock clock) {
     auto& s = *impl_;
     if (s.phase == Impl::Phase::Complete) return;
     using Type = GameInput::Type;
     const double now = applicationTime();
     const double inputAt = std::min(now, event.time);
-    const double musicTime = s.chartTime(now);
-    const double time = stageJudgeTime(musicTime - (now - inputAt), s.options.judgmentOffset);
+    const double musicTime = clock.musicMs + (now - clock.applicationMs);
+    const double time = stageJudgeTime(clock.musicMs + (inputAt - clock.applicationMs), s.options.judgmentOffset);
     if (event.type == GameInput::Type::Back || (event.type == GameInput::Type::KeyUp && event.button == Back)) {
         s.audio.pauseMusic();
         s.result = Result{};
@@ -1994,7 +1999,8 @@ void Stage::input(const GameInput& event) {
         return;
     }
     const auto turn = [&](int side, float delta) {
-        if (const auto* slam = s.chart.rotate(side, delta, time)) s.hitSlam(*slam, musicTime, now);
+        if (const auto* slam = s.chart.rotate(side, delta, time, event.type != Type::TouchMove))
+            s.hitSlam(*slam, musicTime, now);
     };
     if (event.type == GameInput::Type::Rotary || event.type == GameInput::Type::Scroll) {
         const std::array<float, 2> delta{event.left, event.right};
