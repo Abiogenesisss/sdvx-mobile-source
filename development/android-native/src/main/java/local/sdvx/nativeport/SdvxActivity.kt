@@ -10,7 +10,6 @@ import android.hardware.input.InputManager
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
-import android.os.SystemClock
 import android.provider.DocumentsContract
 import android.util.Base64
 import android.util.Log
@@ -36,7 +35,7 @@ import javax.crypto.spec.PBEKeySpec
 
 private external fun nativeRotary(x: Float, y: Float, uptimeNs: Long)
 private external fun nativeKeyTimestamp(keyCode: Int, down: Boolean, uptimeNs: Long)
-private external fun nativeControllerInput(key: Int, value: Int, ageMs: Long)
+private external fun nativeControllerInput(key: Int, value: Int, uptimeNs: Long)
 
 class SdvxActivity : SDLActivity(), InputManager.InputDeviceListener {
     @Volatile private var keyboardPixels = 0
@@ -197,7 +196,7 @@ class SdvxActivity : SDLActivity(), InputManager.InputDeviceListener {
             }
             if (event.repeatCount == 0 && (event.action == KeyEvent.ACTION_DOWN || event.action == KeyEvent.ACTION_UP))
                 nativeControllerInput(key, if (event.action == KeyEvent.ACTION_DOWN) 1 else 0,
-                    SystemClock.uptimeMillis() - event.eventTime)
+                    event.eventTime * 1_000_000L)
             return true
         }
         return super.dispatchKeyEvent(event)

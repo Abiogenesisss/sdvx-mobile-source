@@ -638,14 +638,15 @@ extern "C" JNIEXPORT void JNICALL Java_local_sdvx_nativeport_SdvxActivityKt_nati
 }
 
 extern "C" JNIEXPORT void JNICALL Java_local_sdvx_nativeport_SdvxActivityKt_nativeControllerInput(
-    JNIEnv*, jclass, jint key, jint value, jlong ageMs) {
+    JNIEnv*, jclass, jint key, jint value, jlong uptimeNs) {
     const Uint32 type = sdvx::controllerEvent.load(std::memory_order_relaxed);
     if (!type) return;
     const Uint64 now = SDL_GetTicksNS();
-    const Uint64 age = Uint64(std::max<jlong>(0, ageMs)) * 1000000;
+    // Mode changes use queue time; buttons share the rotary/keyboard uptime epoch.
+    const Uint64 ticks = key != 0 ? sdvx::inputTicks(uptimeNs) : 0;
     SDL_Event event{};
     event.type = type;
-    event.user.timestamp = now - std::min(now, age);
+    event.user.timestamp = ticks && ticks <= now ? ticks : now;
     event.user.code = key;
     event.user.windowID = value;
     SDL_PushEvent(&event);

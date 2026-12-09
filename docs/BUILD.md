@@ -49,3 +49,13 @@ sdkmanager.bat --sdk_root="$env:ANDROID_HOME" 'platform-tools' 'platforms;androi
 默认按[内置曲目清单](SONGS.md)提取本地可用曲目。要指定曲目，可在命令末尾加 `-SongIds 1,2,3`。只需提取素材时加 `-PrepareOnly`；之后可在相同工具环境中运行 `& .\tools\Build-SDVX.ps1` 生成 APK。
 
 需要在手机上追加歌曲或领航员时，请使用对应 APK 制作增量包。[增量包制作与安装](INCREMENTAL.md)
+
+## 4. 单独运行双级 FX 音频回归测试
+
+在仓库根目录运行。需要主机用 C++20 编译器和 nlohmann/json 头文件；用 MSVC 时请打开 Visual Studio 开发者终端。
+
+```powershell
+python -B .\tools\test_stage_audio.py --cxx cl
+```
+
+也可以指定 `--cxx clang++` 或 `--cxx g++`。如果不使用 Windows 工具链中的 nlohmann/json，可用 `--json-include` 指定包含 `nlohmann/json.hpp` 的目录。测试只编译音效处理代码，使用合成音频和谱面，不需要 HDD、Android SDK 或 APK。

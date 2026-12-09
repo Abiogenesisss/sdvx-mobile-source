@@ -10,6 +10,7 @@
 !/tools/*.ps1
 !/tools/*.sh
 !/tools/*.py
+!/tools/test_stage_audio.cpp
 !/development/
 !/development/android-native/
 !/development/android-native/*.gradle
