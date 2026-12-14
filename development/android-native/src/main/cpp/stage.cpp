@@ -592,10 +592,10 @@ struct Stage::Impl {
     std::array<unsigned, 6> feedbackSeen{};
     std::array<float, 100> gaugeHistory{};
     size_t nextGauge = 0;
-    Bindings hudBindings, gaugeBindings, chainBindings;
-    int chainMilestone = 0;
+    Bindings hudBindings, gaugeBindings, chainBindings, milestoneBindings;
+    int displayedScore = -1, chainHitsSeen = 0, chainMilestone = 0;
+    double chainVisibleUntil = 0;
     double chainMilestoneAt = -1;
-    bool chainMilestoneGold = false;
     Phase phase = Phase::Ready;
     double clock = 0, phaseAt = -1, startedAt = 0, lastFrame = -1, postRollAt = -1;
     double readyDuration = 0, endDuration = 0, frozen = 0;
@@ -868,13 +868,27 @@ struct Stage::Impl {
                 if (hold.started < 0) hold = {now, -1};
             } else if (hold.started >= 0) hold = {-1, now};
         }
-        // GameJudgeComboView binds the current chain to the milestone movie.
+        // 1804344c7 / 180433b60: only a hit refreshes the one-second CHAIN display.
         const auto& stats = chart.stats();
+        const int hits = stats.critical + stats.near;
+        if (hits == chainHitsSeen) return;
+        chainHitsSeen = hits;
+        chainVisibleUntil = now + 1000;
+        const auto bindChain = [](Bindings& bindings, int value, bool gold, bool dimLeadingZeros) {
+            for (int digit = 0; digit < 4; ++digit) {
+                auto& binding = bindings["chain_" + std::string(digit + 1, '0') + "_usr"];
+                binding.path = (gold ? "hud/num_chain_a_" : "hud/num_chain_b_") + std::to_string(value % 10) + ".png";
+                binding.sourceRect = {1, 1, 54, 60};
+                binding.tint.a = dimLeadingZeros && digit > 0 && value == 0 ? .3f : 1.f;
+                value /= 10;
+            }
+        };
+        bindChain(chainBindings, stats.lastHitChain, stats.lastHitGold, true);
         const int milestone = stats.maxChain / 100;
         if (milestone > chainMilestone) {
             chainMilestone = milestone;
             chainMilestoneAt = now;
-            chainMilestoneGold = stats.errors == 0;
+            bindChain(milestoneBindings, milestone * 100, stats.milestoneGold, false);
         }
     }
 
@@ -1595,12 +1609,14 @@ struct Stage::Impl {
         if (startHeld) hudBindings.erase("pt_sousa");
         else hudBindings["pt_sousa"] = "";
         const auto& stats = chart.stats();
-        int score = options.exScore ? chart.exScore() : chart.score();
-        for (int digit = 0; digit < 8; ++digit) {
-            auto& binding = hudBindings["score_" + std::string(digit + 1, '0') + "_usr"];
-            binding.path = "hud/num_score_" + std::to_string(score % 10) + ".png";
-            binding.tint = digit > 0 && score == 0 ? ScoreLeadingZero : White;
-            score /= 10;
+        if (int score = options.exScore ? chart.exScore() : chart.score(); score != displayedScore) {
+            displayedScore = score;
+            for (int digit = 0; digit < 8; ++digit) {
+                auto& binding = hudBindings["score_" + std::string(digit + 1, '0') + "_usr"];
+                binding.path = "hud/num_score_" + std::to_string(score % 10) + ".png";
+                binding.tint = digit > 0 && score == 0 ? ScoreLeadingZero : White;
+                score /= 10;
+            }
         }
         const bool permissive = options.permissiveRate >= 0;
         if (permissive) {
@@ -1658,27 +1674,15 @@ struct Stage::Impl {
     }
 
     void drawCombo(double now, bool milestone) {
-        const auto& stats = chart.stats();
-        const auto bindChain = [&](int value, bool gold, bool dimLeadingZeros) {
-            for (int digit = 0; digit < 4; ++digit) {
-                auto& binding = chainBindings["chain_" + std::string(digit + 1, '0') + "_usr"];
-                binding.path = (gold ? "hud/num_chain_a_" : "hud/num_chain_b_") + std::to_string(value % 10) + ".png";
-                binding.sourceRect = {1, 1, 54, 60};
-                binding.tint.a = dimLeadingZeros && digit > 0 && value == 0 ? .3f : 1.f;
-                value /= 10;
-            }
-        };
         if (milestone && chainMilestone > 0) {
-            // 180434575–18043487c dispatches 01–05 and then returns to 02.
-            const auto clip = chainMilestoneClips[chainMilestone == 1 ? 0 : 1 + (chainMilestone - 2) % 4];
+            // 180434575–180434623 uses eff_combo_05 for every milestone from 500 on.
+            const auto clip = chainMilestoneClips[std::min<size_t>(chainMilestone, chainMilestoneClips.size()) - 1];
             const double elapsed = now - chainMilestoneAt;
             if (elapsed < render.afpDuration("hud_chain", "eff_chain", clip)) {
-                bindChain(chainMilestone * 100, chainMilestoneGold, false);
-                render.afp("hud_chain", "eff_chain", clip, elapsed, false, {0, 0, Width, Height}, chainBindings);
+                render.afp("hud_chain", "eff_chain", clip, elapsed, false, {0, 0, Width, Height}, milestoneBindings);
             }
         }
-        if (!milestone && stats.chain > 0) {
-            bindChain(stats.chain, stats.errors == 0, true);
+        if (!milestone && now < chainVisibleUntil) {
             render.afp("hud_chain", "chain", "0", 0, false, {0, 0, Width, Height}, chainBindings);
         }
     }

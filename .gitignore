@@ -11,6 +11,7 @@
 !/tools/*.sh
 !/tools/*.py
 !/tools/test_stage_audio.cpp
+!/tools/test_stage_judgment.cpp
 !/development/
 !/development/android-native/
 !/development/android-native/*.gradle

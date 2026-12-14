@@ -521,24 +521,49 @@ StageChart::StageChart(const nlohmann::json& source, bool mirror, bool excessive
     // points. The tail changes input/FX state but is not a scoring note.
     for (const auto& button : buttons_) {
         std::vector<std::pair<size_t, double>> interior;
-        double groupStart = 0;
+        size_t group = 0;
         for (size_t i = 0; i < button.holds.size(); ++i) {
             const auto id = button.holds[i];
             auto& note = notes[id];
             const auto& ticks = holdTicks[id];
             const bool continues = i && holdTicks[button.holds[i - 1]][1] == ticks[0];
             if (!continues) {
-                groupStart = note.start;
+                group = i;
                 addCheck(Head, id, note.start, HoldWide);
-            } else note.headJudged = true;
-            note.holdGroupStart = groupStart;
+                checks_.back().opens = note.start + windows_[HoldWide].front().seconds * 1000.0;
+            }
             for (double time : checkTicks(ticks[0] + !continues, ticks[1], ticks[2])) interior.emplace_back(id, time);
             addCheck(Tail, id, note.end, HoldNarrow);
             const bool follows = i + 1 < button.holds.size() && holdTicks[button.holds[i + 1]][0] == ticks[1];
             if (!follows) {
                 const size_t remove = std::min<size_t>(2, interior.size() > 4 ? interior.size() - 4 : 0);
                 interior.resize(interior.size() - remove);
-                for (const auto& [object, time] : interior) addCheck(Hold, object, time, HoldNarrow);
+                // 180474ced–180474fa2: type 2 can be hit as soon as the window
+                // opens. Type 3 measures the interval since the preceding point.
+                const double head = notes[button.holds[group]].start;
+                const double wideEarly = windows_[HoldWide].front().seconds * 1000.0;
+                const double headDeadline = head + windows_[HoldWide].back().seconds * 1000.0;
+                const double narrowEarly = windows_[HoldNarrow].front().seconds * 1000.0;
+                double previous = head, deadline = headDeadline;
+                for (const auto& [object, time] : interior) {
+                    addCheck(Hold, object, time, HoldNarrow);
+                    auto& point = checks_.back();
+                    point.opens = time + narrowEarly;
+                    if (point.deadline < headDeadline) {
+                        point.deadline = headDeadline;
+                    } else if (previous < point.opens && headDeadline < time + wideEarly) {
+                        point.type = HoldSpan;
+                        point.opens = previous;
+                        point.deadline = time;
+                    }
+                    previous = time;
+                    deadline = point.deadline;
+                }
+                for (size_t segment = group; segment <= i; ++segment) {
+                    auto& part = notes[button.holds[segment]];
+                    part.holdOpens = head + wideEarly;
+                    part.holdDeadline = deadline;
+                }
                 interior.clear();
             }
         }
@@ -596,6 +621,8 @@ StageChart::StageChart(const nlohmann::json& source, bool mirror, bool excessive
     for (size_t i = 0; i < checks_.size(); ++i) {
         const auto& check = checks_[i];
         sustained += check.scores;
+        if (!autoPlay && (check.type == Head || check.type == Hold))
+            buttons_[notes[check.object].button].holdWindows.push_back(i);
         if (check.type == Slam) {
             knobs_[lasers[check.object].side].slams.push_back(i);
             slams += check.scores;
@@ -795,33 +822,49 @@ int StageChart::laserMaterial(const StageLaser& laser) const {
     return knob.active ? 1 : 2;
 }
 
+void StageChart::matchHold(Button& button, double time) {
+    if (!button.holdPressedAt) return;
+    while (button.nextWindow < button.holdWindows.size()) {
+        auto& point = checks_[button.holdWindows[button.nextWindow]];
+        if (point.opens > time) break;
+        if (!point.resolved) {
+            if (*button.holdPressedAt < notes[point.object].holdOpens) break;
+            point.resolved = true;
+            record(judgmentCritical, HoldObject);
+        }
+        ++button.nextWindow;
+    }
+}
+
 ButtonPress StageChart::press(int index, double time) {
     advance(time);
     auto& button = buttons_[index];
     if (button.down) return {};
     button.down = true;
-    button.pressedAt = time;
     auto* hold = currentHold(button);
-    if (hold) {
-        hold->active = time >= hold->start + windows_[HoldWide].front().seconds * 1000.0 && time <= hold->end;
-        publishHold(index, button, hold);
-        if (hold->active && !hold->headJudged && resultAt(HoldWide, time, hold->start) == judgmentCritical) {
-            hold->headJudged = true;
-            record(judgmentCritical, HoldObject);
+    const bool inHold = hold && time >= hold->holdOpens && time <= hold->end;
+    // 18041b50d queues objects when their early window opens. A chip consumes
+    // the press (1804acc13), and a hold removes it from the chip queue (1804ad0e0).
+    if (button.nextChip < button.chips.size()) {
+        auto& chip = notes[button.chips[button.nextChip]];
+        const auto window = chipWindow(chip);
+        const double chipOpens = chip.start + windows_[window].front().seconds * 1000.0;
+        if (!inHold || time > hold->holdDeadline || chipOpens <= hold->holdOpens) {
+            const int result = resultAt(window, time, chip.start);
+            if (result != 0 && result != judgmentMiss) {
+                judgeChip(chip, result);
+                if (result < 2 || result > 8) return {.judgment = result};
+                return {result, chip.sample, chip.start - time};
+            }
         }
     }
-    // Keep unresolved chip checkpoints in chart order. The original referee
-    // consumes the lane's queued presses while evaluating each checkpoint.
-    auto* chip = button.nextChip < button.chips.size() ? &notes[button.chips[button.nextChip]] : nullptr;
-    const int result = chip ? resultAt(chipWindow(*chip), time, chip->start) : 0;
-    if (hold && hold->active && (result == 0 || result == 1 || result == judgmentMiss)) {
-        setFeedback(index, judgmentCritical);
-        return {.judgment = judgmentCritical};
-    }
-    if (result == 0 || result == judgmentMiss) return {};
-    judgeChip(*chip, result);
-    if (result < 2 || result > 8) return {.judgment = result};
-    return {result, chip->sample, chip->start - time};
+    if (!inHold) return {};
+    button.holdPressedAt = time;
+    hold->active = true;
+    publishHold(index, button, hold);
+    matchHold(button, time);
+    setFeedback(index, judgmentCritical);
+    return {.judgment = judgmentCritical};
 }
 
 void StageChart::release(int index, double time) {
@@ -833,7 +876,10 @@ void StageChart::releaseButton(int index, double time) {
     auto& button = buttons_[index];
     if (!button.down) return;
     button.down = false;
-    button.presses.emplace_back(button.pressedAt, time);
+    if (button.holdPressedAt) {
+        button.presses.emplace_back(*button.holdPressedAt, time);
+        button.holdPressedAt.reset();
+    }
     if (auto* hold = currentHold(button)) hold->active = false;
     publishHold(index, button, nullptr);
 }
@@ -877,8 +923,9 @@ const StageLaser* StageChart::matchSlam(int side, int direction, double time) {
         // still waiting for the opposite turn, it must not swallow this input.
         const bool incomingHead = next == &hit && hit.start.startsPhrase && current->slam() &&
                                   time >= hit.start.time;
-        if (!incomingHead && (hit.start.sectionStart != current->start.sectionStart ||
-            std::abs(knob.position - hit.start.position) >= knobTolerance)) continue;
+        // 18047c5cd publishes the turn direction before the tracking distance
+        // check. The slam referee (1804ad35c/1804ad3b0) tests direction and time.
+        if (!incomingHead && hit.start.sectionStart != current->start.sectionStart) continue;
         if (incomingHead && outgoing && !outgoing->queued) {
             // Settle the older note first even if the next turn has already arrived.
             pendingResults_.push_back({outgoing, 0, LaserObject, true});
@@ -1112,6 +1159,7 @@ void StageChart::advance(double time) {
     publishTabs(time);
     advancedTo_ = time;
     for (auto& button : buttons_) {
+        matchHold(button, time);
         while (button.nextChip < button.chips.size()) {
             auto& note = notes[button.chips[button.nextChip]];
             if (!note.judged) {
@@ -1141,15 +1189,17 @@ void StageChart::advance(double time) {
             if (autoPlay_ ? note.end > time : note.end >= time) break;
             note.active = false;
             ++button.nextHold;
+            if (button.nextHold == button.holds.size() || notes[button.holds[button.nextHold]].holdOpens != note.holdOpens) {
+                button.holdPressedAt.reset();
+                button.presses.clear();
+            }
         }
         auto* hold = currentHold(button);
         if (hold) {
-            const double earliest = hold->holdGroupStart + windows_[HoldWide].front().seconds * 1000.0;
             hold->active = autoPlay_ ? time >= hold->start && time < hold->end
-                : button.down && button.pressedAt >= earliest && time >= earliest && time <= hold->end;
+                : button.holdPressedAt && *button.holdPressedAt >= hold->holdOpens && time <= hold->end;
         }
         publishHold(i, button, hold);
-        while (!button.presses.empty() && button.presses.front().second < time - 500) button.presses.pop_front();
     }
 }
 
@@ -1157,34 +1207,34 @@ int StageChart::judge(Checkpoint& check) {
     if (autoPlay_) {
         if (check.type == Head) {
             auto& note = notes[check.object];
-            note.headJudged = true;
             setFeedback(note.button, judgmentCritical);
         } else if (check.type == Tail) {
             notes[check.object].judged = true;
         } else if (check.type == Slam) autoFeedback_.slams.push_back(&lasers[check.object]);
         return judgmentCritical;
     }
-    if (check.type == Head) {
-        auto& note = notes[check.object];
-        if (note.headJudged) return 0;
-        note.headJudged = true;
+    if (check.type == Head || check.type == Hold) {
+        if (check.resolved) return 0;
+        check.resolved = true;
         return judgmentMiss;
     }
-    if (check.type == Hold || check.type == Tail) {
+    if (check.type == Tail) {
         auto& note = notes[check.object];
-        const auto& button = buttons_[note.button];
-        const double start = std::max(note.start, check.time + windows_[HoldNarrow].front().seconds * 1000.0);
-        const double end = std::min(note.end, check.deadline);
-        const double earliest = note.holdGroupStart + windows_[HoldWide].front().seconds * 1000.0;
+        note.active = false;
+        note.judged = true;
+        return 0;
+    }
+    if (check.type == HoldSpan) {
+        // 1804acf21–1804acf86 requires strictly more than 75% coverage.
+        const auto& note = notes[check.object];
+        auto& button = buttons_[note.button];
+        const double start = check.opens, end = check.time;
+        while (!button.presses.empty() && button.presses.front().second <= start) button.presses.pop_front();
         double held = 0;
-        for (const auto& [down, up] : button.presses) {
-            if (down >= earliest) held += std::max(0.0, std::min(end, up) - std::max(start, down));
-        }
-        if (button.down && button.pressedAt >= earliest) held += std::max(0.0, end - std::max(start, button.pressedAt));
-        if (check.type == Tail) {
-            note.active = false;
-            note.judged = true;
-        }
+        for (const auto& [down, up] : button.presses)
+            held += std::max(0.0, std::min(end, up) - std::max(start, down));
+        if (button.holdPressedAt && *button.holdPressedAt >= note.holdOpens)
+            held += std::max(0.0, end - std::max(start, *button.holdPressedAt));
         return held > (end - start) * .75 ? judgmentCritical : judgmentMiss;
     }
     if (check.resolved || check.queued) return 0;
@@ -1226,7 +1276,11 @@ void StageChart::applyResult(int result, Kind kind, bool slam) {
     if (hit) {
         if (near) ++stats_.near;
         else ++stats_.critical;
-        stats_.maxChain = std::max(stats_.maxChain, ++stats_.chain);
+        stats_.lastHitChain = ++stats_.chain;
+        stats_.lastHitGold = stats_.errors == 0;
+        if (stats_.chain > stats_.maxChain && stats_.chain % 100 == 0)
+            stats_.milestoneGold = stats_.lastHitGold;
+        stats_.maxChain = std::max(stats_.maxChain, stats_.chain);
     } else {
         ++stats_.errors;
         stats_.chain = 0;

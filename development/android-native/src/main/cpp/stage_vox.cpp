@@ -29,12 +29,11 @@ std::string_view trim(std::string_view text) {
     return text.substr(first, text.find_last_not_of(whitespace) - first + 1);
 }
 
-Fields split(std::string_view text) {
-    Fields fields;
+void split(std::string_view text, Fields& fields) {
+    fields.clear();
     for (text = trim(text); !text.empty(); text = trim(text.substr(fields.back().size()))) {
         fields.push_back(text.substr(0, text.find_first_of(whitespace)));
     }
-    return fields;
 }
 
 int integer(std::string_view value) {
@@ -95,8 +94,9 @@ struct VoxClock {
             throw std::runtime_error("Invalid VOX meter or tempo map");
         const int baseGrid = checkedInt(4LL * resolution);
         int grid = baseGrid;
+        Fields fields;
         for (const auto row : beats) {
-            const auto fields = split(row);
+            split(row, fields);
             if (fields.size() != 3) throw std::runtime_error("Invalid VOX meter row");
             const int denominator = integer(fields[2]);
             if (denominator <= 0) throw std::runtime_error("Invalid VOX meter denominator");
@@ -105,7 +105,7 @@ struct VoxClock {
         scale = grid / baseGrid;
         ticksPerQuarter = grid / 4;
         for (const auto row : beats) {
-            const auto fields = split(row);
+            split(row, fields);
             const auto at = position(fields[0]);
             const int numerator = integer(fields[1]);
             const int denominator = integer(fields[2]);
@@ -118,7 +118,7 @@ struct VoxClock {
         }
         double time = 0;
         for (const auto row : bpms) {
-            const auto fields = split(row);
+            split(row, fields);
             const int start = tick(position(fields.at(0)));
             const auto value = std::string(fields.at(1));
             size_t consumed = 0;
@@ -153,10 +153,18 @@ struct VoxClock {
     }
 };
 
-void sortByTick(json& rows) {
-    std::stable_sort(rows.begin(), rows.end(), [](const json& left, const json& right) {
-        return left.at("tick").get<int>() < right.at("tick").get<int>();
-    });
+struct TimedRow {
+    int tick;
+    json data;
+};
+
+json sortedRows(std::vector<TimedRow> rows) {
+    // Preserve source order at equal ticks without looking up JSON keys during sorting.
+    std::ranges::stable_sort(rows, {}, &TimedRow::tick);
+    json::array_t result;
+    result.reserve(rows.size());
+    for (auto& row : rows) result.push_back(std::move(row.data));
+    return result;
 }
 
 } // namespace
@@ -181,7 +189,8 @@ nlohmann::json parseVox(std::string_view bytes, const nlohmann::json& judgment, 
         resolution == sections.end() ? defaultResolution : integer(resolution->second.at(0)));
     const int version = integer(sections.at("FORMAT VERSION").at(0));
 
-    json events = json::array();
+    Fields fields;
+    std::vector<TimedRow> events;
     for (int track = 1; track <= 8; ++track) {
         const auto trackName = "TRACK" + std::to_string(track);
         const auto source = sections.find(trackName);
@@ -189,14 +198,20 @@ nlohmann::json parseVox(std::string_view bytes, const nlohmann::json& judgment, 
         const bool laser = track == 1 || track == 8;
         const size_t step = laser ? (version >= 13 ? 9 : 8) : 2;
         for (const auto row : source->second) {
-            const auto fields = split(row);
+            split(row, fields);
             const auto at = fields.at(0);
             const int start = clock.tick(position(at));
-            json values = Fields(fields.begin() + 1, fields.end());
+            json::array_t values;
+            values.reserve(fields.size() - 1);
+            for (size_t i = 1; i < fields.size(); ++i) values.emplace_back(fields[i]);
             if (clock.scale != 1 && values.size() > step)
                 values[step] = std::to_string(checkedInt(int64_t{integer(fields[step + 1])} * clock.scale));
-            json event = {{"track", track}, {"position", at}, {"tick", start},
-                          {"time_ms", clock.milliseconds(start)}, {"fields", std::move(values)}};
+            auto& event = events.emplace_back(start, json::object()).data;
+            event["track"] = track;
+            event["position"] = at;
+            event["tick"] = start;
+            event["time_ms"] = clock.milliseconds(start);
+            event["fields"] = std::move(values);
             if (!laser) {
                 const int length = integer(fields.at(1));
                 if (length > 0) {
@@ -204,31 +219,29 @@ nlohmann::json parseVox(std::string_view bytes, const nlohmann::json& judgment, 
                     event["hold_end"] = {{"tick", end}, {"time_ms", clock.milliseconds(end)}};
                 }
             }
-            events.push_back(std::move(event));
         }
         sections.erase(source);
     }
-    sortByTick(events);
 
-    json controls = json::array();
+    std::vector<TimedRow> controls;
     for (const auto name : {"SPCONTROLER", "LOCKED_SPCONTROLER"}) {
         const auto source = sections.find(name);
         if (source == sections.end()) continue;
         for (const auto row : source->second) {
-            const auto fields = split(row);
+            split(row, fields);
             const int start = clock.tick(position(fields.at(0)));
             const int mode = integer(fields.at(2));
             const int duration = checkedInt(int64_t{integer(fields.at(3))} * clock.scale);
             const Fields parameters(fields.begin() + 4, fields.end());
-            controls.push_back({{"position", fields[0]}, {"name", fields[1]}, {"tick", start},
+            controls.push_back({start, {{"position", fields[0]}, {"name", fields[1]}, {"tick", start},
                 {"time_ms", clock.milliseconds(start)}, {"mode", mode}, {"duration_ticks", duration},
-                {"parameters", parameters}});
+                {"parameters", parameters}}});
         }
         sections.erase(source);
     }
     if (const auto source = sections.find("POSTEFFECT"); source != sections.end()) {
         for (const auto row : source->second) {
-            const auto fields = split(row);
+            split(row, fields);
             const auto name = fields.at(3);
             const auto label = fields.at(6);
             if (!((label == "Strength" && (name == "ChromaticAbberation" || name == "RadicalBlur"))
@@ -240,21 +253,20 @@ nlohmann::json parseVox(std::string_view bytes, const nlohmann::json& judgment, 
                 if (value.ends_with('f')) value.remove_suffix(1);
                 return value;
             };
-            controls.push_back({{"name", std::string(name) + std::string(label)}, {"position", fields[0]},
+            controls.push_back({start, {{"name", std::string(name) + std::string(label)}, {"position", fields[0]},
                 {"tick", start}, {"time_ms", clock.milliseconds(start)}, {"mode", integer(fields[1])},
                 {"duration_ticks", duration.ends_with("ms") ? 0 : checkedInt(int64_t{integer(duration)} * clock.scale)},
-                {"parameters", json::array({parameter(fields[fields.size() - 2]), parameter(fields.back())})}});
+                {"parameters", json::array({parameter(fields[fields.size() - 2]), parameter(fields.back())})}}});
         }
     }
-    sortByTick(controls);
     const auto endPosition = sections.at("END POSITION").at(0);
     const int end = clock.tick(position(endPosition));
     const auto& meter = clock.meters.front();
     return {{"ticks_per_quarter", clock.ticksPerQuarter}, {"bpm", clock.tempos.front().bpm},
         {"meter", json::array({meter.numerator, meter.denominator})}, {"tempo_map", clock.tempoMap},
         {"meter_map", clock.meterMap}, {"chart_end", {{"position", endPosition}, {"tick", end},
-            {"time_ms", clock.milliseconds(end)}}}, {"events", std::move(events)},
-        {"controllers", std::move(controls)}, {"other_vox_sections", sections},
+            {"time_ms", clock.milliseconds(end)}}}, {"events", sortedRows(std::move(events))},
+        {"controllers", sortedRows(std::move(controls))}, {"other_vox_sections", sections},
         {"judgment", judgment.at("judgment")}, {"offsets", judgment.at("offsets")}, {"max_exscore", maxExscore}};
 }
 

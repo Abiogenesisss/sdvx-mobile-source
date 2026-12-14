@@ -32,6 +32,8 @@ struct StageScore {
     int errors = 0;
     int chain = 0;
     int maxChain = 0;
+    int lastHitChain = 0;
+    bool lastHitGold = false, milestoneGold = false;
     int total = 0;
     int maxEx = 0;
     double gauge = 0;
@@ -42,8 +44,8 @@ struct StageNote {
     int button;
     double start, end;
     int preset, sample;
-    bool longNote, headJudged = false, active = false, judged = false;
-    double holdGroupStart = 0;
+    bool longNote, active = false, judged = false;
+    double holdOpens = 0, holdDeadline = 0;
     struct FxTiming { int cycle = 1, lead = 0; float mix = 0; };
     std::array<FxTiming, 2> fx{};
     bool storeIntermediate = false;
@@ -154,20 +156,21 @@ private:
     struct TiltKey { double time; float value; };
     enum Window { Chip, FxChip, HoldWide, HoldNarrow, LaserTrack, LaserSlam };
     enum Kind { ChipObject, HoldObject, LaserObject };
-    enum Check { Head, Hold, Tail, Track, Slam };
+    enum Check { Head, Hold, HoldSpan, Tail, Track, Slam };
     struct Boundary { float seconds; int result; };
     struct Checkpoint {
         Check type;
         size_t object;
         double time, deadline;
         bool scores = false, resolved = false, contacted = false, queued = false;
+        double opens = 0;
     };
     struct Button {
-        std::vector<size_t> chips, holds;
+        std::vector<size_t> chips, holds, holdWindows;
         std::deque<std::pair<double, double>> presses;
-        size_t nextChip = 0, nextHold = 0;
+        size_t nextChip = 0, nextHold = 0, nextWindow = 0;
         bool down = false;
-        double pressedAt = 0;
+        std::optional<double> holdPressedAt;
     };
     struct FilterHistory { float x1 = 0, x2 = 0, y1 = 0, y2 = 0; };
     struct KnobAudio {
@@ -200,6 +203,7 @@ private:
     int resultAt(Window table, double input, double object) const;
     Window chipWindow(const StageNote& note) const;
     StageNote* currentHold(Button& button);
+    void matchHold(Button& button, double time);
     const StageLaser* currentLaser(int side, const CursorState& state) const;
     KnobAudio advanceKnob(int side, CursorState& state, double from, double to, bool judging);
     void markLaserContact(Knob& knob, double from, double to, bool following);
