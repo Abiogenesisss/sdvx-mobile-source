@@ -55,7 +55,6 @@
         <div id="result-auto" class="field original-text" data-baseline="23"></div>
         <div id="result-retries" class="field original-text" data-baseline="19"></div>
         <div id="result-balance" class="field original-text" data-baseline="18"></div>
-        <div id="skill-question" class="field original-text" data-baseline="22"></div>
         <div id="result-grid" class="field original-text" data-image="result/bg_grid_result.png"></div>
         <div id="result-record-flag" class="field original-text" data-image="result_original/icon_best.png"></div>
         <div id="result-record-banner" class="field original-text" data-image="result_details/text_update_rival.png"></div>
@@ -88,10 +87,6 @@
         <div id="result-force-delta" class="field original-text" data-baseline="14.4" data-unlimited="true"></div>
         <div id="summary-pass-badge" class="field original-text" data-image="entry_checkin/blpass_on_3f716f9d06.png"></div>
         <div id="summary-pass-expiry" class="field original-text" data-baseline="12.6"></div>
-        <div id="skill-panel-before" class="field original-text" data-image=""></div>
-        <div id="skill-name-before" class="field original-text" data-baseline="40"></div>
-        <div id="skill-panel-after" class="field original-text" data-image=""></div>
-        <div id="skill-name-after" class="field original-text" data-baseline="40"></div>
         <div id="result-blaster-slot" class="field original-text"></div>
         <div id="result-background" class="field original-text" data-image="menu/art/bg_iseki.png"></div>
         <div id="result-profile-slot" class="field original-text"></div>
@@ -101,7 +96,6 @@
             <div class="field original-text profile-card"></div>
             <div class="field original-text profile-greeting" data-baseline="19">よろしくお願いします</div>
             <div class="field original-text profile-name" data-baseline="30"></div>
-            <div class="field original-text profile-skill-name" data-baseline="15.0588235"></div>
             <div class="field original-text profile-force"></div>
             <div class="field original-text profile-force-icon" data-image=""></div>
             <div class="field original-text profile-force-stars"></div>

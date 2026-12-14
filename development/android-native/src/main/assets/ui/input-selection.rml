@@ -2,9 +2,11 @@
     <head></head>
     <body>
         <div id="skill" class="input-view">
-            <div class="target" data-action="skill-step" data-value="-1" style="left:0px; top:326px; width:1080px; height:449px;"></div>
+            <div class="target" data-action="skill-step" data-value="-2" style="left:85px; top:326px; width:910px; height:222px;"></div>
+            <div class="target" data-action="skill-step" data-value="-1" style="left:85px; top:548px; width:910px; height:227px;"></div>
             <div class="target" data-action="confirm" data-value="0" style="left:0px; top:775px; width:1080px; height:370px;"></div>
-            <div class="target" data-action="skill-step" data-value="1" style="left:0px; top:1145px; width:1080px; height:452px;"></div>
+            <div class="target" data-action="skill-step" data-value="1" style="left:85px; top:1145px; width:910px; height:212px;"></div>
+            <div class="target" data-action="skill-step" data-value="2" style="left:85px; top:1357px; width:910px; height:240px;"></div>
             <div class="target" data-action="skill-category" data-value="-1" style="left:120.0px; top:195px; width:420.0px; height:70px;"></div>
             <div class="target" data-action="skill-category" data-value="1" style="left:540.0px; top:195px; width:420.0px; height:70px;"></div>
         </div>

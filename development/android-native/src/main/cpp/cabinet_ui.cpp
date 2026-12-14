@@ -149,8 +149,13 @@ void Cabinet::menuAction(std::string_view action, int value) {
     else if (action == "entry-confirm") confirmEntry();
     else if (action == "pin-key") { pinFocus_ = value; confirmEntry(); }
     else if (action == "entry-choice") { entryFocus_ = value; confirmEntry(); }
-    else if (action == "entry-name-step" || action == "generator-step" || action == "skill-step") rotate(0, value);
-    else if (action == "mode-step" || action == "valkyrie-step" || action == "skill-category") rotate(1, value);
+    else if (action == "entry-name-step" || action == "generator-step" || action == "skill-category") rotate(0, value);
+    else if (action == "mode-step" || action == "valkyrie-step") rotate(1, value);
+    else if (action == "skill-step") {
+        const auto& group = skillGroups_[skillGroup_];
+        const int row = group.focus + value;
+        if (row >= 0 && row < int(group.courses.size())) rotate(1, value);
+    }
     else if (action == "entry-name-erase") { if (!draftName_.empty()) eraseNameCharacter(); }
     else if (action == "room-tile") { setRoomFocus(value); confirm(); }
     else if (action == "room-subscreen") enter(Page::Crew);

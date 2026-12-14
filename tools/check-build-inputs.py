@@ -24,6 +24,7 @@ for path in (catalog, app / "src/main/cpp/stage_registration_2026101300.inc",
 required = ["songs/judgment.json", "font/0000.ttc", "crew/grace/model/grace_ver7.moc3", "crew/rasis/model/rasis_ver7.moc3",
             "crew/shaders/FragShaderSrc.frag", "title_original/afp-library.json", "stage_bg/catalog.json",
             "crew/catalog.json","crew/voice/index.json","game_nemsys/catalog.json","skill_selector/courses.json",
+            "skill_selector/skill_names.png",
             "songs/details.json","songs/selection.json","stage/sound/general_sampler.json","subscreen/achievements.json",
             "subscreen/catalog.json","result/bg_grid_result.png","crew_selector/afp-library.json",
             "stage/touch/note.png","stage/touch/fx.png","startup/warning_j.png"]

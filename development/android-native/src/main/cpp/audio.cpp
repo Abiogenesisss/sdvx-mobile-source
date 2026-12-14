@@ -223,6 +223,11 @@ void Audio::prepareSample(std::string_view path, int simultaneous) {
     impl_->sample(path, simultaneous);
 }
 
+void Audio::stopSample(std::string_view path) {
+    const auto sample = impl_->samples.find(std::string(path));
+    if (sample != impl_->samples.end() && sample->second) BASS_SampleStop(sample->second);
+}
+
 void Audio::startEffectLoop(std::string_view path, float gain, uint64_t loopStartBytes) {
     stopEffectLoop();
     const auto bytes = readAsset(path);

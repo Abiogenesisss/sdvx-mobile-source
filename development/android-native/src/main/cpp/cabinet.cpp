@@ -57,6 +57,7 @@ constexpr auto NameEnd = "entry_original/audio/s24_name_entry_end.wav";
 constexpr auto CountMove = "result_force/audio/s151_result_score_move.wav";
 constexpr auto CountEnd = "result_force/audio/s152_result_score_decide.wav";
 constexpr auto SkillTitleCursor = "skill_effects/audio/title-cursor.wav";
+constexpr auto SkillRateMove = "skill_effects/audio/achievement-move.wav";
 constexpr auto ShutterIn = "flow/se_02_in006_shutter_nabra.wav";
 constexpr auto ShutterOut = "flow/se_03_out005_shutter_nabra.wav";
 constexpr auto TrackIn = "flow/se_02_in004_musicselect_shutter.wav";
@@ -154,7 +155,8 @@ void Cabinet::loadCatalogs() {
             // External imports may contain just the normal-size jacket, or the shared slot-1 image.
             const auto paddedId = folder.substr(0, folder.find('_'));
             const auto cover = "jk_" + paddedId + "_";
-            const auto slot = std::to_string(row.at("slot").get<int>());
+            chart.musicType = row.at("slot").get<int>() - 1;
+            const auto slot = std::to_string(chart.musicType + 1);
             const std::array jackets{track.jacket,cover+slot+".png",cover+"1_b.png",cover+"1.png",
                                      cover+slot+"_s.png",cover+"1_s.png"};
             const auto found = std::ranges::find_if(jackets, [&](const auto& file) { return exists(prefix+file); });
@@ -187,26 +189,26 @@ void Cabinet::loadCatalogs() {
     if (songs_.empty()) throw std::runtime_error("NABLA song library contains no playable charts");
     std::sort(versions_.begin(), versions_.end());
     versions_.erase(std::unique(versions_.begin(), versions_.end()), versions_.end());
-    const auto courseSets=Json::parse(readAsset("skill_selector/courses.json"));
-    for (const auto& set:courseSets) for (const auto& source:set.at("courses")) {
-        Course course{source.at("name"),set.at("name"),source.at("level"),source.at("nameID"),
-                      set.at("id"),source.at("id"),{}};
-        for (const auto& item:source.at("tracks")) {
-            const int id=item.at("mid"), type=item.at("mty");
-            for (int s=0;s<int(songs_.size());++s) if (songs_[s].charts.front().track.id==id) {
-                for (int c=0;c<int(songs_[s].charts.size());++c) {
-                    const auto& chart=songs_[s].charts[c];
-                    const auto& label = chart.track.label;
-                    if ((type==0 && label=="NOV") || (type==1 && label=="ADV") ||
-                        (type==2 && label=="EXH") || (type==4 && label=="MXM") ||
-                        (type==3 && label!="NOV" && label!="ADV" && label!="EXH" && label!="MXM" && label!="ULT")) {
-                        course.tracks.emplace_back(s,c);break;
-                    }
-                }
-                break;
-            }
+    const auto courseSets = Json::parse(readAsset("skill_selector/courses.json"));
+    for (const auto& set : courseSets) for (const auto& source : set.at("courses")) {
+        skillCoursesListed_ = true;
+        Course course{source.at("name"), set.at("name"), source.at("level"), source.at("nameID"),
+                      set.at("id"), source.at("id"), {}, set.at("isNew").get<int>() != 0,
+                      set.at("version"), source.at("type")};
+        // 18034c327 and 18034c91b: track_no selects the slot. Only complete courses enter the selector.
+        const auto& tracks = source.at("tracks");
+        course.tracks.resize(tracks.size(), {-1, -1});
+        for (const auto& item : tracks) {
+            const int id = item.at("mid"), type = item.at("mty");
+            const auto song = std::ranges::find_if(songs_, [id](const Song& entry) {
+                return entry.charts.front().track.id == id;
+            });
+            if (song == songs_.end()) break;
+            const auto chart = std::ranges::find(song->charts, type, &Chart::musicType);
+            if (chart == song->charts.end()) break;
+            course.tracks.at(item.at("no").get<size_t>()) = {int(song - songs_.begin()), int(chart - song->charts.begin())};
         }
-        if (course.tracks.empty() || course.tracks.size()!=source.at("tracks").size()) continue;
+        if (tracks.empty() || std::ranges::any_of(course.tracks, [](auto track) { return track.first < 0; })) continue;
         courses_.push_back(std::move(course));
     }
     options_.speed = 7;
@@ -451,10 +453,22 @@ void Cabinet::loadProfile() {
     blasterEnergy_ = std::clamp(profile.value("blaster_energy", 0), 0, MaxBlasterEnergy);
     exChallengeUnlocks_ = profile.value("ex_challenge_unlocks", decltype(exChallengeUnlocks_){});
     for (auto& unlocked : exChallengeUnlocks_) unlocked = std::clamp(unlocked, 0, 4);
-    skillLevel_ = profile.value("skill_level", 0);
+    skillLevel_ = std::clamp(profile.value("skill_level", 0), 0, 12);
     skillTitle_ = profile.value("skill_title", 0);
     if (skillTitle_ < 0 || skillTitle_ > 14) skillTitle_ = 0;
     clearedSkillCourses_ = profile.value("cleared_skill_courses", decltype(clearedSkillCourses_){});
+    skillRecords_.clear();
+    for (const auto& row : profile.value("skill_records", Json::array())) {
+        const auto key = row.at("course").get<std::array<int, 3>>();
+        skillRecords_[key] = {row.at("score"), row.at("ex_score"), row.at("grade"),
+                              row.at("achievement"), row.at("lamp")};
+    }
+    // Older saves only know which course bonuses were collected.
+    for (const auto& course : courses_) {
+        if (std::ranges::find(clearedSkillCourses_, std::pair{course.seasonId, course.id}) != clearedSkillCourses_.end())
+            skillRecords_.try_emplace(course.key(), SkillRecord{.lamp = 2});
+    }
+    skillFrame_ = skillFrame(skillLevel_);
     const auto stats = profile.value("play_stats", Json::object());
     playCount_ = stats.value("plays", 0);
     playDays_ = stats.value("days", 0);
@@ -545,6 +559,10 @@ void Cabinet::saveProfile() const {
     profile["skill_level"] = skillLevel_;
     profile["skill_title"] = skillTitle_;
     profile["cleared_skill_courses"] = clearedSkillCourses_;
+    auto& skillRecords = profile["skill_records"] = Json::array();
+    for (const auto& [key, best] : skillRecords_)
+        skillRecords.push_back({{"course",key}, {"score",best.score}, {"ex_score",best.exScore},
+            {"grade",best.grade}, {"achievement",best.achievement}, {"lamp",best.lamp}});
     profile["play_stats"] = {{"plays",playCount_},{"days",playDays_},{"today",todayPlays_},
         {"day_chain",dayChain_},{"week_chain",weekChain_},{"last_day",lastPlayDay_},{"last_week",lastPlayWeek_}};
     if (!cardId_.empty()) profile["card_id"] = cardId_;
@@ -571,30 +589,69 @@ const Cabinet::Chart& Cabinet::chart() const {
     return song().charts[chartIndex_];
 }
 
-bool Cabinet::skillPassed() const {
-    return activeCourse_ && sessionResults_.size() == courses_[*activeCourse_].tracks.size()
-        && lower(sessionResults_.back().result.outcome) != "crash";
+const Cabinet::SkillRecord& Cabinet::skillRecord(const Course& course) const {
+    static const SkillRecord unplayed;
+    const auto it = skillRecords_.find(course.key());
+    return it == skillRecords_.end() ? unplayed : it->second;
 }
 
-int Cabinet::skillAchievement() const {
-    const auto trackCount = static_cast<int>(courses_[*activeCourse_].tracks.size());
-    // 1805f59e0 awards 100–200% on completion and uses course progress on failure.
-    if (skillPassed()) {
-        int score = 0;
-        for (const auto& track : sessionResults_) score += track.result.score;
-        return 100 + std::clamp((score / trackCount - 9000000) / 10000, 0, 100);
+int Cabinet::skillFrame(int level) const {
+    if (level == 0) return 0;
+    // CRecordDatabase::0x1803519d0 uses the server's season_new_flg per level.
+    const int threshold = level <= 9 ? 13000 : level == 10 ? 15000 : level == 11 ? 16000 : 17000;
+    bool currentClear = false, allCleared = true, allQualified = true;
+    for (const auto& course : courses_) {
+        if (course.level != level) continue;
+        const auto& best = skillRecord(course);
+        currentClear |= course.isNew && best.lamp >= 2;
+        allCleared &= best.lamp >= 2;
+        allQualified &= best.achievement >= threshold;
     }
+    return !currentClear ? 0 : allQualified ? 3 : allCleared ? 2 : 1;
+}
+
+void Cabinet::finishSkillCourse() {
+    const auto& course = courses_[*activeCourse_];
+    const int count = static_cast<int>(course.tracks.size());
+    // 1805f58e0/1805f5fd0 use the weakest result and the full course maximum.
+    SkillRecord run;
+    run.lamp = 4;
     int cleared = 0;
-    for (const auto& track : sessionResults_) cleared += lower(track.result.outcome) != "crash";
-    return std::min(99, static_cast<int>((cleared + result_.gauge) * 100 / trackCount));
+    for (const auto& [selection, result] : sessionResults_) {
+        run.score += result.score;
+        if (stageOptions_.exScore) run.exScore += result.exScore;
+        constexpr std::array lamps{0, 1, 2, 2, 2, 3, 4, 4};
+        const int lamp = lamps[lampRank(result.outcome)];
+        run.lamp = std::min(run.lamp, lamp);
+        cleared += lamp >= 2;
+    }
+    const int average = run.score / count;
+    run.grade = scoreGrade(average);
+    // 1805f59e0 stores hundredths of a percent. Failure uses the song clock,
+    // not the PERMISSIVE gauge, which has already reached zero.
+    if (cleared == count) {
+        const float excess = std::clamp((average - 9000000) * .000001f, 0.f, 1.f);
+        run.achievement = int((1.f + excess) * 10000.f);
+    } else {
+        run.lamp = 1;
+        run.achievement = std::min(9999, int((cleared + float(result_.progress)) * 10000.f / count));
+    }
+    skillResult_ = run;
+    if (result_.cancelled || result_.autoPlay) return;
+    auto& best = skillRecords_[course.key()];
+    best.score = std::max(best.score, run.score);
+    best.exScore = std::max(best.exScore, run.exScore);
+    best.grade = std::max(best.grade, run.grade);
+    best.lamp = std::max(best.lamp, run.lamp);
+    best.achievement = std::max(best.achievement, run.achievement);
+    if (!skillPassed()) return;
+    skillLevel_ = std::max(skillLevel_, course.level);
+    skillFrame_ = skillFrame(skillLevel_);
+    skillPanelChanged_ = skillLevel_ != skillLevelBefore_ || skillFrame_ != skillFrameBefore_;
 }
 
 std::string_view Cabinet::skillResultIntro() const {
     return skillPassed() ? "in_success" : "in_fail";
-}
-
-double Cabinet::skillResultIntroDuration() const {
-    return activeCourse_ ? render_.afpDuration("skill_effects", skillResultIntro(), "in") : 0;
 }
 
 int Cabinet::skillBonusRemaining(int amount) const {
@@ -1242,8 +1299,11 @@ void Cabinet::enter(Page next, bool newTrack) {
         break;
     case Page::Skill:
         activeCourse_.reset();
+        skillIntroMs_ = previous == Page::Matching ? 0 : render_.afpDuration("skill_effects", "in_skill_sel", "in");
+        skillReadyMs_ = skillIntroMs_ > 0 ? skillIntroMs_ + render_.afpDuration("skill_effects", "in_skill_sel", "tail") : 0;
+        skillMovedAt_ = -1;
         render_.queueAfp("next_area", "loading", "loading_in");
-        play("skill_effects/audio/select-in.wav", .398107f);
+        if (skillIntroMs_ > 0) play("skill_effects/audio/select-in.wav", .398107f);
         break;
     case Page::Crew:
         roomTab_ = 0;
@@ -1275,9 +1335,18 @@ void Cabinet::enter(Page next, bool newTrack) {
         skillChangeEndPlayed_ = false;
         skillFailureSpoken_ = false;
         skillTitleHandled_ = false;
+        skillRateShown_ = -1;
+        skillRateDoneAt_ = -1;
         skillTitleAt_ = skillTitleFocusAt_ = skillTitleDecidedAt_ = -1;
         skillBonusPhase_ = SkillBonusPhase::Pending;
+        skillResultIntroMs_ = skillChangeAt_ = skillChangeEnd_ = 0;
         if (activeCourse_) {
+            skillResultIntroMs_ = render_.afpDuration("skill_effects", skillResultIntro(), "in");
+            if (skillPanelChanged_) {
+                // The skill_total_info clip ends on the original skill_change_in label.
+                skillChangeAt_ = render_.afpDuration("skill_effects", "skill_total_info", "0");
+                skillChangeEnd_ = skillChangeAt_ + render_.afpDuration("skill_effects", "skill_change", "in");
+            }
             // 1805ab880 starts bank 24 slot 1 on success and slot 2 on failure.
             play(skillPassed() ? "skill_effects/audio/analysis-success.wav" : "skill_effects/audio/analysis-fail.wav",
                  .398107f);
@@ -1763,20 +1832,38 @@ void Cabinet::update(double nowMs) {
         elapsed >= render_.afpDuration("result_original", "result_all_default", "in"))
         resultRewardsAt_ = now_;
     if (page_ == Page::Summary) {
-        const double resultAge = elapsed - skillResultIntroDuration();
+        const double resultAge = elapsed - skillResultIntroMs_;
         if (activeCourse_ && !skillPassed() && !skillFailureSpoken_ && resultAge >= 0) {
             skillFailureSpoken_ = true;
             navigator_.enqueue(NavigatorCue::SkillFailed, now_);
         }
-        if (skillLevelChanged_ && !skillChangePlayed_ && resultAge >= SkillChangeAt) {
+        if (skillPanelChanged_ && !skillChangePlayed_ && resultAge >= skillChangeAt_) {
             skillChangePlayed_ = true;
-            navigator_.enqueue(NavigatorCue::SkillLevelUp, now_);
+            if (skillLevel_ > skillLevelBefore_) navigator_.enqueue(NavigatorCue::SkillLevelUp, now_);
             play("skill_effects/audio/skill-change.wav", 1.122018f);
         }
-        const double changeEnd = skillLevelChanged_ ? SkillChangeAt + render_.afpDuration("skill_effects", "skill_change", "in") : 0;
-        if (skillLevelChanged_ && !skillChangeEndPlayed_ && resultAge >= changeEnd) {
+        if (skillPanelChanged_ && !skillChangeEndPlayed_ && resultAge >= skillChangeEnd_) {
             skillChangeEndPlayed_ = true;
             play("skill_effects/audio/skill-change-end.wav");
+        }
+        // 1802fecf0–2fef32: on either side of the count the original waits 333 ms.
+        const double countAge = resultAge - skillChangeEnd_ - 333;
+        if (activeCourse_ && skillRateDoneAt_ < 0 && countAge >= 0) {
+            const int target = skillResult_.achievement / 100;
+            const int step = target >= 100 ? 3 : 2;
+            if (skillRateShown_ < 0 && target) {
+                if (skillPassed()) audio_.startEffectLoop(CountMove, twoDxGain(48));
+                else play(SkillRateMove, twoDxGain(50));
+            }
+            skillRateShown_ = std::min(target, (1 + int(countAge * .12)) * step);
+            if (skillRateShown_ == target) {
+                if (target) {
+                    if (skillPassed()) audio_.stopEffectLoop();
+                    else audio_.stopSample(SkillRateMove);
+                }
+                play(CountEnd, twoDxGain(43));
+                skillRateDoneAt_ = now_;
+            }
         }
         if (!summaryCountDone_) {
             if (resultAge >= 2200) {
@@ -1787,15 +1874,16 @@ void Cabinet::update(double nowMs) {
                 summaryCountPlaying_ = true;
             }
         }
-        if (activeCourse_ && skillPassed() && !skillTitleHandled_ && resultAge >= changeEnd && summaryCountDone_) {
+        if (activeCourse_ && (skillRateDoneAt_ < 0 || now_ - skillRateDoneAt_ < 333)) return;
+        if (activeCourse_ && skillPassed() && !skillTitleHandled_ && summaryCountDone_) {
             skillTitleHandled_ = true;
             const auto& course = courses_[*activeCourse_];
             if (skillTitle_ == 0) {
                 skillTitle_ = course.nameId;
                 saveProfile();
-            } else if (skillTitle_ != course.nameId) {
+            } else if (skillTitle_ != course.nameId || skillLevelBefore_ != skillLevel_) {
                 skillTitleAt_ = now_;
-                skillTitleFocus_ = 0;
+                skillTitleFocus_ = -1;
             }
         }
         if (skillTitleAt_ >= 0) {
@@ -1858,6 +1946,8 @@ void Cabinet::update(double nowMs) {
         return;
     }
     if ((page_ == Page::Caution && elapsed >= render_.afpDuration("caution_original","caution","0"))
+        // 180550371 / 180551b0c: after the 60-second countdown, show 00 for a second and accept the focus.
+        || (page_ == Page::Skill && elapsed >= skillReadyMs_ + SongTime + 1000)
         || (page_ == Page::Result && elapsed >= ResultTime) || (page_ == Page::Summary && elapsed >= SummaryTime)
         || (page_ == Page::Saved && elapsed >= 4200 && navigator_.readyForVoice())
         || (page_ == Page::GameEnd && elapsed >= 8000 && navigator_.readyForVoice())) {
@@ -2005,6 +2095,7 @@ void Cabinet::stageFinished(const Result& result, double nowMs) {
     if (result.cancelled) {
         if (activeCourse_) {
             result_ = result;
+            finishSkillCourse();
             go(Page::Summary);
         } else go(practiceExpired() ? (sessionResults_.empty() ? Page::Saved : Page::Summary) : Page::Songs);
         return;
@@ -2068,10 +2159,8 @@ void Cabinet::stageFinished(const Result& result, double nowMs) {
     forceDone_ = forceEffect_ == 0;
     sessionResults_.push_back({track, result});
     if (!result.autoPlay) {
-        if (skillPassed() && courses_[*activeCourse_].level > skillLevel_) {
-            skillLevel_ = courses_[*activeCourse_].level;
-            skillLevelChanged_ = true;
-        }
+        if (activeCourse_ && (result.outcome == "crash" || sessionResults_.size() == courses_[*activeCourse_].tracks.size()))
+            finishSkillCourse();
         saveProfile();
     }
     go(Page::Result);
@@ -2119,8 +2208,29 @@ std::span<const Cabinet::PaymentOffer> Cabinet::modePayments(int mode) {
     }
 }
 
+void Cabinet::prepareSkillSelection() {
+    // 1802b101f: access to a type-1 course depends on the player's current skill level.
+    skillGroups_.clear();
+    skillGroup_ = 0;
+    for (int index = 0; index < int(courses_.size()); ++index) {
+        const auto& course = courses_[index];
+        if (course.type == 1 && skillLevel_ < course.level - 1) continue;
+        // 18034c423 / 1802b1061 / 1802b1212: each group initially focuses its last course.
+        int key = 14;
+        if (course.type == 0 || course.type == 1) {
+            if (course.level >= 1 && course.level <= 12) key = course.level;
+        } else if (course.type == 3) key = 13;
+        else if (course.seasonId == 7 || course.seasonId == 8) key = 15;
+        auto group = std::ranges::lower_bound(skillGroups_, key, {}, &SkillGroup::key);
+        if (group == skillGroups_.end() || group->key != key)
+            group = skillGroups_.insert(group, SkillGroup{key, {}});
+        group->focus = int(group->courses.size());
+        group->courses.push_back(index);
+    }
+}
+
 void Cabinet::startSession(const PaymentOffer& offer) {
-    if (!offer.session || (offer.session == StartType::Skill && courses_.empty())) {
+    if (!offer.session) {
         notice("このモードは現在利用できません");
         return;
     }
@@ -2152,7 +2262,9 @@ void Cabinet::startSession(const PaymentOffer& offer) {
     activeCourse_.reset();
     skillLevelBefore_ = skillLevel_;
     skillTitleBefore_ = skillTitle_;
-    skillLevelChanged_ = false;
+    skillFrameBefore_ = skillFrame_;
+    skillPanelChanged_ = false;
+    skillResult_ = {};
     practiceUntil_ = 0;
     sessionResults_.clear();
     sessionPackets_ = sessionBlocks_ = 0;
@@ -2639,6 +2751,16 @@ void Cabinet::confirm() {
         if (now_ - entered_ < render_.afpDuration("payment", "paseli_credit", "in")) return;
     }
     if (page_ == Page::Mode && now_ - modeStarted_ < render_.afpDuration("mode_flow", "mode_select", "in")) return;
+    if (page_ == Page::Mode && modeIndex_ == SkillMode) {
+        prepareSkillSelection();
+        if (skillGroups_.empty()) {
+            if (!skillCoursesListed_) notice("コースデータがありません");
+            else if (courses_.empty()) notice("コースの楽曲データがインストールされていません");
+            else notice("プレー可能なコースがありません");
+            return;
+        }
+    }
+    if (page_ == Page::Skill && now_ - entered_ < skillReadyMs_) return;
     if (premiumExit() && now_ - entered_ < render_.afpDuration("session_dialog", "win_yes_no", "in")) return;
     if (page_ == Page::Caution && now_ - entered_ < render_.afpDuration("caution_original","caution","0")) return;
     if (page_ == Page::Stage || transition_ || roomDepartureAt_ >= 0) return;
@@ -2655,7 +2777,7 @@ void Cabinet::confirm() {
     if (page_ == Page::Crew && roomTab_ == 3 && draftStyle_ == boardStyle_ && draftBase_ == boardBase_ && draftStickers_ == placedStickers_) return;
     if (page_ != Page::Pin && page_ != Page::Credit && page_ != Page::Matching && page_ != Page::Caution
         && page_ != Page::Saved && page_ != Page::GameEnd
-        && page_ != Page::Songs)
+        && page_ != Page::Songs && !(page_ == Page::Summary && activeCourse_))
         play(page_ == Page::Room && RoomPages[roomFocus_] == Page::Caution ? "room_flow/se_05_decide003_high.wav" : Decide);
     switch (page_) {
     case Page::Title: go(Page::Pin); break;
@@ -2742,17 +2864,8 @@ void Cabinet::confirm() {
         break;
     }
     case Page::Skill: {
-        const double intro = render_.afpDuration("skill_effects", "in_skill_sel", "in");
-        if (now_ - entered_ < intro) break;
-        const auto& course = courses_[courseIndex_];
-        for (const auto& [songIndex, chartIndex] : course.tracks) {
-            if (!songs_[songIndex].charts[chartIndex].installed) {
-                notice("コースの楽曲データがインストールされていません");
-                return;
-            }
-        }
-        activeCourse_ = courseIndex_;
-        play(Decide);
+        const auto& group = skillGroups_[skillGroup_];
+        activeCourse_ = group.courses[group.focus];
         go(Page::Matching);
         break;
     }
@@ -2849,8 +2962,7 @@ void Cabinet::confirm() {
             return;
         }
         if (activeCourse_) {
-            const auto changeEnd = skillLevelChanged_ ? SkillChangeAt + render_.afpDuration("skill_effects", "skill_change", "in") : 0;
-            if (now_ - entered_ < skillResultIntroDuration() + changeEnd) return;
+            if (skillRateDoneAt_ < 0 || now_ - skillRateDoneAt_ < 333) return;
             if (skillPassed()) {
                 if (skillBonusPhase_ == SkillBonusPhase::Waiting) {
                     if (now_ - skillBonusAt_ < render_.afpDuration("skill_effects/windows", "win_skill_bonus", "in")) return;
@@ -3080,8 +3192,8 @@ void Cabinet::rotate(int side, int steps) {
             now_ - skillTitleAt_ >= render_.afpDuration("skill_effects/windows", "win_skill_change", "in")) {
             const int focus = steps < 0 ? 0 : 1;
             if (focus != skillTitleFocus_) {
+                skillTitleFocusAt_ = skillTitleFocus_ < 0 ? -1 : now_;
                 skillTitleFocus_ = focus;
-                skillTitleFocusAt_ = now_;
                 play(SkillTitleCursor);
             }
         }
@@ -3133,34 +3245,21 @@ void Cabinet::rotate(int side, int steps) {
         return;
     case Page::Mode: modeIndex_ = wrap(modeIndex_ + steps, ModeCount); break;
     case Page::Skill: {
-        if (now_ - entered_ < render_.afpDuration("skill_effects", "in_skill_sel", "in")) return;
-        const int previous = courseIndex_;
-        const auto& selected = courses_[courseIndex_];
-        if (side == 0) {
-            std::vector<int> levels;
-            for (const auto& course : courses_)
-                if (std::find(levels.begin(), levels.end(), course.level) == levels.end()) levels.push_back(course.level);
-            const auto position = std::find(levels.begin(), levels.end(), selected.level) - levels.begin();
-            const int level = levels[wrap(static_cast<int>(position) + steps, static_cast<int>(levels.size()))];
-            auto next = std::find_if(courses_.begin(), courses_.end(), [&](const auto& course) {
-                return course.level == level && course.set == selected.set;
-            });
-            if (next == courses_.end())
-                next = std::find_if(courses_.begin(), courses_.end(), [=](const auto& course) { return course.level == level; });
-            courseIndex_ = static_cast<int>(next - courses_.begin());
-        } else {
-            std::vector<int> choices;
-            for (int i = 0; i < static_cast<int>(courses_.size()); ++i)
-                if (courses_[i].level == selected.level) choices.push_back(i);
-            const auto position = std::find(choices.begin(), choices.end(), courseIndex_) - choices.begin();
-            courseIndex_ = choices[wrap(static_cast<int>(position) + steps, static_cast<int>(choices.size()))];
-        }
-        if (courseIndex_ != previous) {
-            if (side == 0)
-                audio_.sfx("skill_effects/audio/s103_music_select_level_cursor.wav", twoDxGain(78), 1);
-            else
-                play(Cursor);
-        }
+        if (now_ - entered_ < skillReadyMs_) return;
+        // 180551d69 / 180551eaf: course and level both stop at their respective ends.
+        auto& group = skillGroups_[skillGroup_];
+        auto& focus = side == 0 ? skillGroup_ : group.focus;
+        const int count = int(side == 0 ? skillGroups_.size() : group.courses.size());
+        const int next = std::clamp(focus + steps, 0, count - 1);
+        if (next == focus) return;
+        skillPreviousGroup_ = skillGroup_;
+        skillPreviousRow_ = group.focus;
+        skillMovedAt_ = now_;
+        focus = next;
+        if (side == 0)
+            audio_.sfx("skill_effects/audio/s103_music_select_level_cursor.wav", twoDxGain(78), 1);
+        else
+            play(Cursor);
         return;
     }
     case Page::Credit:
@@ -3591,9 +3690,10 @@ void Cabinet::input(const GameInput& input) {
                 }
                 return;
             }
+            const bool skillLevelDrag = page_ == Page::Skill && std::abs(input.x - touchStart_.x) > std::abs(input.y - touchStart_.y);
             const bool vertical = (page_ == Page::Songs && touchStart_.x >= 510 && touchStart_.y > 160 && touchStart_.y < 1700)
-                || page_ == Page::Mode || page_ == Page::Skill;
-            const bool horizontal = page_ == Page::Songs && touchStart_.x < 510 && touchStart_.y > 250;
+                || page_ == Page::Mode || (page_ == Page::Skill && !skillLevelDrag);
+            const bool horizontal = skillLevelDrag || (page_ == Page::Songs && touchStart_.x < 510 && touchStart_.y > 250);
             if (vertical || horizontal) {
                 const float delta = vertical ? dragAnchor_.y - input.y : dragAnchor_.x - input.x;
                 const float stepSize = vertical ? 92 : 105;
@@ -3601,7 +3701,7 @@ void Cabinet::input(const GameInput& input) {
                 if (steps) {
                     if (vertical) dragAnchor_.y -= steps * stepSize;
                     else dragAnchor_.x -= steps * stepSize;
-                    rotate(page_ == Page::Settings ? 0 : (vertical ? 1 : 0), steps);
+                    rotate(vertical ? 1 : 0, steps);
                     dragged_ = true;
                 }
             }

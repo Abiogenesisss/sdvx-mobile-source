@@ -556,6 +556,7 @@ void Cabinet::footer(bool result) {
     case Page::Pin: deadline = entered_ + PinTime; break;
     case Page::Mode: case Page::Credit: deadline = modeStarted_ + ModeTime; break;
     case Page::Room: deadline = roomStarted_ + RoomTime; break;
+    case Page::Skill: deadline = entered_ + skillReadyMs_ + SongTime; break;
     case Page::Exit: deadline = entered_ + ContinueTime; break;
     case Page::Result: deadline = entered_ + ResultTime; break;
     case Page::Summary:
@@ -797,10 +798,16 @@ void Cabinet::drawPlayerCard(Rect bounds, int style, bool draft) {
 }
 
 PlayerCard Cabinet::playerCard(bool draft) const {
+    const bool before = activeCourse_ && (page_ == Page::Result ||
+        (page_ == Page::Summary && skillPanelChanged_ && !skillChangeEndPlayed_));
+    // The first name is automatic. Keep it visible between skill_change and the end of the count.
+    const int title = activeCourse_ && page_ == Page::Summary && skillPassed() && !skillTitle_
+        ? courses_[*activeCourse_].nameId : skillTitle_;
     return {playerName_, appealCards_[draft ? draftCard_ : appealCard_].image, selectedCrew_,
             draft ? draftStyle_ : boardStyle_, page_ == Page::Result
                 ? (forceDone_ ? forceAfter_ : forceBefore_) : totalForce(),
-            skillLevel_, skillTitle_};
+            before ? skillLevelBefore_ : skillLevel_, before ? skillTitleBefore_ : title,
+            before ? skillFrameBefore_ : skillFrame_};
 }
 
 static std::string skillPanel(int level, int name = 0) {
@@ -810,29 +817,44 @@ static std::string skillPanel(int level, int name = 0) {
     return path;
 }
 
-static std::string_view skillName(int name) {
-    // The skill-panel name IDs and authored strings are from 180135500.
-    constexpr std::array<std::string_view, 15> names{
-        "", "岳 翔", "流 星", "月 衝", "瞬 光", "天 極", "烈 風", "雷 電",
-        "麗 華", "魔騎士", "剛力羅", "或帝滅斗", "暴龍天", "音戯探偵", "風 雲",
-    };
-    return names.at(name);
+static void drawSkillPanel(Render& render, int level, int name, Rect bounds, int frame = 0) {
+    // 1801374c0: the earned level selects the finish even when retaining a previous name.
+    ImageBinding title;
+    if (name) {
+        const int column = level == 0 ? 0 : level <= 10 ? 1 : level == 11 ? 2 : 3;
+        title = {"skill_selector/skill_names.png", {1 + column * 162.f, 1 + (name - 1) * 44.f, 160, 42}};
+    }
+    render.afp("skill_selector", "skill_panel", "0", 0, false, bounds,
+               {{"back",skillPanel(level, name)}, {"name",title}});
+    if (frame) {
+        constexpr std::array frames{"frame_normal_none","frame_normal_silver","frame_normal_gold","frame_normal_sp"};
+        // psd_skill's normal frame animation jumps back to "loop" at frame 270.
+        render.afp("skill_selector", frames[frame], "0", std::fmod(applicationTime(), 270000. / 120), true, bounds);
+    }
 }
 
-static void drawSkillName(Render& render, int name, Rect bounds) {
-    if (name == 0) return;
-    const float fontSize = 40 * bounds.h / 170;
-    render.text(skillName(name), bounds.x + bounds.w * (169.f / 300), bounds.y + bounds.h * .5f + fontSize * .32f,
-                fontSize, White, TextAlign::Center, bounds.w, TextFont::MaruGothicW4);
+static ImageBinding skillPanelBinding(Render& render, int level, int name, int frame) {
+    const auto target = "runtime/skill-" + std::to_string(level) + "-" + std::to_string(name) + "-" + std::to_string(frame);
+    if (frame || !render.imageSize(target).x) {
+        render.captureImage(target, 300, 170, [&] {
+            drawSkillPanel(render, level, name, {0,0,300,170}, frame);
+        });
+    }
+    return {target, {0,170,300,-170}, {0,0,300,170}};
 }
 
 static void playProfileCard(Render& render, Rect bounds, const PlayerCard& card) {
     render.afp("result_profile", card.style ? "profile_card_02_gachi" : "profile_card_01_enjoy", "0", 0, false,
         bounds,
         {{"player_name",""},{"player_title",""},{"player_location",""},{"player_force",""},
-         {"player_skill",ImageBinding{skillPanel(card.skillLevel, card.skillTitle),{}, {37,53,226,64}}},
+         {"player_skill",""},
          {"appeal_card",ImageBinding{card.appealImage,{}, {40,40,150,192}}},
          {"crew_portrait",crewInfo(card.crew).preview}});
+    const float scale = bounds.w / 300;
+    const float panel = card.style ? .4f : .42f;
+    drawSkillPanel(render, card.skillLevel, card.skillTitle,
+        {bounds.x + (235 - 150 * panel) * scale, bounds.y + (258 - 85 * panel) * scale,
+         300 * panel * scale, 170 * panel * scale}, card.skillFrame);
 }
 
 void drawProfileCard(Render& render, Rect bounds, const PlayerCard& card) {
@@ -841,7 +863,6 @@ void drawProfileCard(Render& render, Rect bounds, const PlayerCard& card) {
     render.text("よろしくお願いします", bounds.x+10*scale, bounds.y+19*scale, 19*scale,
                 White, TextAlign::Left, 280*scale, TextFont::MaruGothicW4);
     render.text(card.name,bounds.x+150*scale,bounds.y+53*scale,30*scale,White,TextAlign::Center,254*scale,TextFont::Display);
-    drawSkillName(render, card.skillTitle, {bounds.x+37*scale, bounds.y+53*scale,226*scale,64*scale});
     const int force = card.force;
     const int band = forceBand(force);
     char emblem[64], value[24];
@@ -867,11 +888,9 @@ void Cabinet::drawResultProfile(const char* id) {
     std::snprintf(value, sizeof(value), "%d.%03d", card.force / 1000, card.force % 1000);
 
     auto& name = *layout.QuerySelector(".profile-name");
-    auto& title = *layout.QuerySelector(".profile-skill-name");
     auto& total = *layout.QuerySelector(".profile-force-value");
     auto& icon = *layout.QuerySelector(".profile-force-icon");
     setUiText(name, card.name);
-    if (card.skillTitle) setUiText(title, skillName(card.skillTitle));
     setUiText(total, value);
     uiImage(icon, emblem);
     document_->GetContext()->Update();
@@ -895,7 +914,6 @@ void Cabinet::drawResultProfile(const char* id) {
     playProfileCard(render_, project(*layout.QuerySelector(".profile-card")), card);
     drawUiElement(*layout.QuerySelector(".profile-greeting"), destination.x, destination.y, scale);
     drawUiElement(name, destination.x, destination.y, scale);
-    if (card.skillTitle) drawUiElement(title, destination.x, destination.y, scale);
     render_.afp("result_force", "force_playdate_s", "0", 0, false, project(*layout.QuerySelector(".profile-force")));
     drawUiElement(icon, destination.x, destination.y, scale);
     render_.afp("result_force", std::string(band < 24 ? "star_silver_" : "star_gold_") + std::to_string(band % 4 + 1),
@@ -1173,36 +1191,146 @@ void Cabinet::drawCredit(double elapsed) {
 }
 
 void Cabinet::drawSkill(double elapsed) {
-    render_.afp("skill_selector","bg_skill","normal",elapsed,true);
-    if (elapsed < render_.afpDuration("skill_effects", "in_skill_sel", "in")) {
+    render_.afp("skill_selector", "bg_skill", "normal", elapsed, true);
+    if (elapsed < skillIntroMs_) {
         render_.afp("skill_effects", "in_skill_sel", "in", elapsed);
         return;
     }
-    const auto& selected=courses_[courseIndex_];
+    const double age = elapsed - skillIntroMs_;
+    // 1802b52d2–5454 moves toward the target by the current speed, then subtracts 0.5 each tick.
+    const auto move = [](int from, int to, float speed, int& ticks) {
+        while (ticks > 0 && from != to) {
+            --ticks;
+            const int distance = std::abs(to - from);
+            from = int(from + (to > from ? speed : -speed));
+            speed -= .5f;
+            if (distance < speed) return to;
+        }
+        return from;
+    };
+    int groupIndex = skillGroup_, shift = 0;
+    const double entranceDuration = render_.afpDuration("skill_selector", "big_frame", "in");
+    double entrance = -1;
+    const double moveAge = now_ - skillMovedAt_;
+    // The longer 1770-pixel exit takes 12 ticks at the group speed, a vertical step at most four.
+    const bool changingLevel = skillPreviousGroup_ != skillGroup_;
+    const bool movingRow = skillMovedAt_ >= 0 && !changingLevel && moveAge < 4000. / 120;
+    if (skillMovedAt_ >= 0 && changingLevel && moveAge < 12000. / 120 + entranceDuration) {
+        // 1802b37c4 / 1802b33e5: outgoing and incoming cards use opposite edges.
+        int ticks = int(moveAge * .12);
+        const bool higher = skillGroup_ > skillPreviousGroup_;
+        const int edge = higher ? -1230 : 1770;
+        const int outgoing = move(540, edge, 160, ticks);
+        if (outgoing != edge) {
+            groupIndex = skillPreviousGroup_;
+            shift = outgoing - 540;
+            entrance = -1;
+        } else {
+            entrance = ticks * (1000. / 120);
+            shift = move(higher ? 1770 : -1230, 540, 160, ticks) - 540;
+        }
+    } else if (skillMovedAt_ < 0 && skillIntroMs_ > 0 && age < entranceDuration) {
+        entrance = age;
+        int ticks = int(entrance * .12);
+        shift = move(1770, 540, 80, ticks) - 540;
+    }
+    const auto& group = skillGroups_[groupIndex];
+    const auto& selected = courses_[group.courses[group.focus]];
     field("course-set", selected.set);
-    constexpr std::array<float,5> tops{326,548,775,1135,1357};
-    for(int offset=-2;offset<=2;++offset) {
-        const int index=(courseIndex_+offset+int(courses_.size()))%int(courses_.size());
-        const auto& course=courses_[index];
-        const bool current=offset==0;
-        const float x=current?30.f:85.f, y=tops[offset+2];
-        const auto& first=songs_[course.tracks.front().first].charts[course.tracks.front().second].track;
-        Bindings bindings{{"jacket",first.asset(first.jacket)}};
-        for(int i=0;i<4;++i) bindings["level_"+std::to_string(i+1)]=i<int(course.tracks.size())
-            ? "song_row/level_small_"+lower(songs_[course.tracks[i].first].charts[course.tracks[i].second].track.label)+".png" : "";
-        render_.afp("skill_selector",current?"big_frame":"small_frame","in_end",0,false,
-            {x,y,current?1020.f:910.f,current?370.f:240.f},bindings);
-        rowField("course-labels", offset + 2, 0, course.name);
-        for(int track=0;track<int(course.tracks.size());++track) {
-            const auto& data=songs_[course.tracks[track].first].charts[course.tracks[track].second].track;
-            rowField("course-labels", offset + 2, track + 1, data.title);
-            level(data.level,{x+(current?361.f:292.f),y+(current?91.f:58.f)+track*(current?37:30),55,22},true);
+    // 1802b2490 / 1802b2695: only the five slots around the focus in this level can be visible.
+    constexpr std::array centers{446, 668, 960, 1255, 1477};
+    constexpr std::array grades{"no", "d", "c", "b", "a", "a_plus", "aa", "aa_plus", "aaa", "aaa_plus"};
+    constexpr std::array marks{"mark_no", "mark_crash", "mark_comp"};
+    const int frame = skillFrame(selected.level);
+    for (int slot = 0; slot < 5; ++slot) {
+        const int index = group.focus + slot - 2;
+        if (index < 0 || index >= int(group.courses.size())) continue;
+        const auto& course = courses_[group.courses[index]];
+        const auto& best = skillRecord(course);
+        const bool current = slot == 2;
+        int center = centers[slot];
+        if (movingRow) {
+            const int previous = slot + (group.focus > skillPreviousRow_ ? 1 : -1);
+            int ticks = int(moveAge * .12);
+            if (previous >= 0 && previous < 5) center = move(centers[previous], center, 80, ticks);
+        }
+        const float x = (current ? 30.f : 85.f) + shift, y = center - (current ? 185.f : 120.f);
+        const auto& first = songs_[course.tracks.front().first].charts[course.tracks.front().second].track;
+        // 1802b4a0c / 1802b671f: mask_usr covers the jacket and tracks of a locked course.
+        Bindings bindings{{"jacket", first.asset(first.jacket)}, {"mask_usr", ""}};
+        for (int i = 0; i < 4; ++i) bindings["level_" + std::to_string(i + 1)] = i < int(course.tracks.size())
+            ? "song_row/level_small_" + lower(songs_[course.tracks[i].first].charts[course.tracks[i].second].track.label) + ".png" : "";
+        bindings["grade"] = best.lamp < 3 ? std::string("skill_selector/") + marks[best.lamp] + ".png" : "";
+        bindings["past_grade"] = best.grade == 10 ? "" : best.grade == 0 ? "skill_selector/grade_no.png"
+            : std::string("result_original/grade_") + grades[best.grade] + ".png";
+        bindings["past_status"] = best.lamp == 0 ? "skill_selector/usr_no_b.png"
+            : best.lamp == 1 ? "skill_selector/usr_failed_b.png" : "";
+        if (!options_.exScore) bindings["total_ex_usr"] = "";
+        int score = best.score, ex = best.exScore, rate = best.achievement / 100;
+        for (int i = 0; i < 8; ++i) {
+            auto& digit = bindings["score_" + std::to_string(i)];
+            digit.path = "total_result/num_score_" + std::to_string(score % 10) + ".png";
+            digit.tint.a = best.lamp ? 1.f : .15f;
+            score /= 10;
+            if (i < 5 && options_.exScore) {
+                auto& extra = bindings["ex_" + std::to_string(i)];
+                extra.path = "result_original/num_score_small_" + std::to_string(ex % 10) + ".png";
+                extra.tint.a = digit.tint.a;
+                ex /= 10;
+            }
+            if (i < 3) {
+                bindings["rate_" + std::to_string(2 - i)] = i && rate == 0 ? ""
+                    : "total_result/num_score_" + std::to_string(rate % 10) + ".png";
+                rate /= 10;
+            }
+        }
+        const auto movie = current ? "big_frame" : "small_frame";
+        const bool entering = entrance >= 0 && entrance < entranceDuration;
+        render_.afp("skill_selector", movie, entering ? "in" : "in_end", entering ? entrance : 0, false,
+                    {x, y, current ? 1020.f : 910.f, current ? 370.f : 240.f}, bindings);
+        if (entering) continue;
+        const float scale = current ? .7f : .46f;
+        drawSkillPanel(render_, course.level, course.nameId, {x + (current ? 137.f : 122.f) - 150 * scale,
+            y + (current ? 72.f : 44.f) - 85 * scale, 300 * scale, 170 * scale}, frame);
+        const auto lamp = [&](const char* name, float cx, float cy, float size) {
+            render_.afp("skill_selector", name, "loop", age, true, {x+cx-size/2, y+cy-size/2, size, size});
+        };
+        if (best.lamp >= 2)
+            lamp("usr_clear_b", current ? 136 : 122, current ? 219 : 143, scale * 300);
+        if (best.lamp >= 3)
+            lamp(best.lamp == 3 ? "usr_uc" : "usr_p", current ? 900 : 831, current ? 279 : 200, current ? 90 : 60);
+        if (best.grade == 10)
+            lamp("usr_sps", current ? 967 : 871, current ? 279 : 200, current ? 90 : 60);
+        if (current) {
+            // 1802b66e3–66ff: the gauge consumes whole percent and caps at 100.
+            const int fill = int(std::min(best.achievement / 100, 100) * .01f * 280 + .5f);
+            render_.afp("skill_effects", "gauge_achievement", "0_per", fill * (1000. / 120), false,
+                        {x + 296, y + 306, 280, 10});
+        }
+        if (document_) {
+            auto& row = *document_->GetElementById("course-labels")->GetChild(slot);
+            if (uiBounds(row).y != y || uiBounds(row).x != x) {
+                uiPixels(row, Rml::PropertyId::Left, x);
+                uiPixels(row, Rml::PropertyId::Top, y);
+                uiDirty_ = true;
+            }
+        }
+        rowField("course-labels", slot, 0, course.name);
+        for (int track = 0; track < int(course.tracks.size()); ++track) {
+            const auto& data = songs_[course.tracks[track].first].charts[course.tracks[track].second].track;
+            rowField("course-labels", slot, track + 1, data.title);
+            level(data.level, {x + (current ? 361.f : 292.f), y + (current ? 91.f : 58.f) + track * (current ? 37 : 30), 55, 22}, true);
         }
     }
     footer();
-    ap("menu","cmn_title","in_end",0,0,0);
-    ap("skill_selector","titletext_skill_analyzer","in_end",0,HeaderTextY,0);
-    ap("skill_selector","operation_skill_analyzer","operation_01",0,1785,0);
+    ap("menu", "cmn_title", "in_end", 0, 0, 0);
+    const bool titleIn = skillIntroMs_ > 0 && age < render_.afpDuration("skill_selector", "titletext_skill_analyzer", "in");
+    ap("skill_selector", "titletext_skill_analyzer", titleIn ? "in" : "in_end", 0, HeaderTextY, titleIn ? age : 0);
+    ap("skill_selector", "operation_skill_analyzer", "operation_01", 0, 1785, 0);
+    if (elapsed < skillReadyMs_) {
+        flushLabels();
+        render_.afp("skill_effects", "in_skill_sel", "tail", age);
+    }
 }
 
 void Cabinet::radar(const Chart& selected, Vec2 center, float radius, bool labels) {
@@ -1833,12 +1961,11 @@ void Cabinet::drawSummary(double elapsed) {
     uiLayer("result-background");
     drawUiLayers();
     if (activeCourse_) {
-        const auto skillIntro = skillResultIntroDuration();
-        if (elapsed < skillIntro) {
+        if (elapsed < skillResultIntroMs_) {
             render_.afp("skill_effects", skillResultIntro(), "in", elapsed);
             return;
         }
-        elapsed -= skillIntro;
+        elapsed -= skillResultIntroMs_;
     }
     const auto intro = render_.afpDuration("total_result", "total_all", "in");
     const double fraction=summaryCountDone_ ? 1 : std::clamp((elapsed-intro)/1200.,0.,1.);
@@ -1917,23 +2044,29 @@ void Cabinet::drawSummary(double elapsed) {
     }
     footer();
     ap("total_result", "operation_total_result", "operation_01", 0, 1785, 0);
-    if (activeCourse_ && elapsed >= intro) {
+    if (activeCourse_) {
         flushLabels();
-        Bindings skillInfo{{"skill",skillPanel(courses_[*activeCourse_].level)}};
-        int rate = skillAchievement();
+        const auto& course = courses_[*activeCourse_];
+        Bindings skillInfo{{"skill",""}};
+        int rate = std::max(0, skillRateShown_);
+        const int fill = int(rate * .01f * 280 + .5f);
         for (int digit = 2; digit >= 0; --digit) {
             skillInfo.emplace("rate_" + std::to_string(digit), digit < 2 && rate == 0 ? ""
                 : "total_result/num_score_" + std::to_string(rate % 10) + ".png");
             rate /= 10;
         }
-        render_.afp("skill_effects", "skill_total_info", "0", 0, false, Screen, skillInfo);
-        render_.afp("skill_effects", skillPassed() ? "hantei_success" : "hantei_fail", "loop", 0,
-                    false, {384,1523,644,84});
-        const auto change = elapsed - SkillChangeAt;
-        if (skillLevelChanged_ && change >= 0 && change < render_.afpDuration("skill_effects", "skill_change", "in"))
+        render_.afp("skill_effects", "skill_total_info", "0", elapsed, false, Screen, skillInfo);
+        render_.afp("skill_effects", "gauge_achievement", "0_per", fill * (1000. / 120), false, {739,1582,280,10});
+        render_.afp("skill_effects", skillPassed() ? "hantei_success" : "hantei_fail", "loop", elapsed,
+                    true, {62,1523,644,84});
+        drawSkillPanel(render_, course.level, course.nameId, {97.5f,1511.3f,186,105.4f});
+        if (elapsed < render_.afpDuration("skill_effects", skillResultIntro(), "tail"))
+            render_.afp("skill_effects", skillResultIntro(), "tail", elapsed);
+        const auto change = elapsed - skillChangeAt_;
+        if (skillPanelChanged_ && change >= 0 && elapsed < skillChangeEnd_)
             render_.afp("skill_effects", "skill_change", "in", change, false, Screen,
-                        {{"before",skillPanel(skillLevelBefore_, skillTitleBefore_)},
-                         {"after",skillPanel(skillLevel_, courses_[*activeCourse_].nameId)}});
+                        {{"before",skillPanelBinding(render_, skillLevelBefore_, skillTitleBefore_, skillFrameBefore_)},
+                         {"after",skillPanelBinding(render_, skillLevel_, course.nameId, skillFrame_)}});
         if (skillTitleAt_ >= 0) drawSkillTitleChange();
         if (skillBonusPhase_ != SkillBonusPhase::Pending && skillBonusPhase_ != SkillBonusPhase::Done)
             drawSkillBonus();
@@ -1949,8 +2082,9 @@ void Cabinet::drawSkillBonus() {
         skillBonusPhase_ == SkillBonusPhase::Counting ? skillBonusRemaining(skillBonus_) : 0;
     Bindings digits;
     for (int digit = 1; digit <= 5; ++digit) {
-        digits.emplace("bonus_" + std::to_string(digit), digit > 1 && amount == 0 ? ""
-            : "skill_effects/windows/num_stamp_bonus_" + std::to_string(amount % 10) + ".png");
+        auto& binding = digits["bonus_" + std::to_string(digit)];
+        binding.path = "skill_effects/windows/num_stamp_bonus_" + std::to_string(amount % 10) + ".png";
+        if (digit > 1 && amount == 0) binding.tint = ScoreLeadingZero;
         amount /= 10;
     }
     render_.afp("skill_effects/windows", "win_skill_bonus", opening ? "in" : closing ? "out" : "in_end", age, false,
@@ -1964,26 +2098,34 @@ void Cabinet::drawSkillTitleChange() {
     const bool deciding = skillTitleDecidedAt_ >= 0;
     const double decisionLength = render_.afpDuration("session_dialog", "yes_no", "decide_yes");
     const bool closing = deciding && decision >= decisionLength;
-    render_.afp("skill_effects/windows", "win_skill_change", closing ? "out" : age < intro ? "in" : "in_end",
-                closing ? decision - decisionLength : age);
-    if (age < intro || closing) return;
-
     const int proposed = courses_[*activeCourse_].nameId;
-    uiLayer("skill-panel-before", skillPanel(skillLevel_, skillTitleBefore_));
-    uiLayer("skill-panel-after", skillPanel(skillLevel_, proposed));
-    if (skillTitleBefore_) field("skill-name-before", skillName(skillTitleBefore_));
-    if (proposed) field("skill-name-after", skillName(proposed));
-    field("skill-question", "このスキルネームに変更しますか？");
-    flushLabels();
-    const auto focusClip = skillTitleFocus_ == 0 ? "no_yes" : "yes_no";
-    const double focusAge = now_ - skillTitleFocusAt_;
-    if (!deciding && skillTitleFocusAt_ >= 0 && focusAge < render_.afpDuration("skill_effects/windows", "yes_no", focusClip)) {
-        ap("skill_effects/windows", "yes_no", focusClip, 0, 1027, focusAge);
-    } else {
-        const auto clip = deciding ? (skillTitleFocus_ == 0 ? "decide_yes" : "decide_no")
-                                   : (skillTitleFocus_ == 0 ? "yes_loop" : "no_loop");
-        ap("session_dialog", "yes_no", clip, 0, 1027, deciding ? decision : age - intro, !deciding);
+    constexpr auto question = "runtime/skill-question";
+    constexpr auto choice = "runtime/skill-choice";
+    if (!render_.imageSize(question).x) {
+        render_.captureImage(question, 1080, 50, [&] {
+            render_.text("このスキルネームに変更しますか？", 540, 32, 22, White, TextAlign::Center, 1080, TextFont::MaruGothicW4);
+        });
     }
+    render_.captureImage(choice, 1080, 68, [&] {
+        const auto focusClip = skillTitleFocus_ == 0 ? "no_yes" : "yes_no";
+        const double focusAge = now_ - skillTitleFocusAt_;
+        if (deciding)
+            ap("session_dialog", "yes_no", skillTitleFocus_ == 0 ? "decide_yes" : "decide_no", 0, 0, decision);
+        else if (skillTitleFocus_ < 0)
+            ap("skill_effects/windows", "yes_no", "notselect_loop", 0, 0, age, true);
+        else if (skillTitleFocusAt_ >= 0 && focusAge < render_.afpDuration("skill_effects/windows", "yes_no", focusClip))
+            ap("skill_effects/windows", "yes_no", focusClip, 0, 0, focusAge);
+        else
+            ap("session_dialog", "yes_no", skillTitleFocus_ == 0 ? "yes_loop" : "no_loop", 0, 0, age - intro, true);
+    });
+    // 1802ffbb0 / 1802ffc22 look up the frame before and after this run at the retained level.
+    const int previousFrame = skillLevelBefore_ == skillLevel_ ? skillFrameBefore_ : 0;
+    render_.afp("skill_effects/windows", "win_skill_change", closing ? "out" : age < intro ? "in" : "in_end",
+                closing ? decision - decisionLength : age, false, Screen,
+                {{"before",skillPanelBinding(render_, skillLevel_, skillTitleBefore_, previousFrame)},
+                 {"after",skillPanelBinding(render_, skillLevel_, proposed, skillFrame_)},
+                 {"question",ImageBinding{question,{0,50,1080,-50},{0,0,1080,50}}},
+                 {"choice",ImageBinding{choice,{0,68,1080,-68},{-238,0,1080,68}}}});
 }
 
 void Cabinet::drawSearch(double elapsed) {

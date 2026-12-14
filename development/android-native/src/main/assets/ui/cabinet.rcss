@@ -165,7 +165,6 @@ body { margin:0; width:100%; height:100%; overflow:hidden; font-family:Nabla; co
 #result-auto { left:651px; top:981px; width:100px; height:37px; font-size:23px; color:#fff; text-align:right; font-family:NablaDisplay; }
 #result-retries { left:176.15px; top:753px; width:56px; height:33px; font-size:19px; color:#fff; text-align:center; font-family:NablaDisplay; }
 #result-balance { left:788px; top:1683px; width:96px; height:32px; font-size:18px; color:#fff; text-align:right; font-family:NablaMaruW4; }
-#skill-question { left:240px; top:832px; width:600px; height:36px; font-size:22px; color:#fff; text-align:center; font-family:NablaMaruW4; }
 #settings-volume { left:226px; top:888px; width:105px; height:58px; font-size:44px; color:#fff; text-align:center; font-family:NablaDisplay; }
 #controller-caption { left:1030px; top:151px; width:260px; height:37px; font-size:23px; color:#fff; text-align:center; font-family:NablaMaruW4; }
 #controller-assignments { left:280px; top:245px; width:590px; height:46px; font-size:32px; color:#fff; text-align:left; font-family:NablaMaruW4; }
@@ -325,10 +324,6 @@ body { margin:0; width:100%; height:100%; overflow:hidden; font-family:Nabla; co
 #result-force-delta { left:132.15px; top:1617.8px; width:150px; height:28.4px; font-size:14.4px; font-family:NablaDigital; text-align:center; }
 #summary-pass-badge { left:115.2px; top:179.6px; width:237.6px; height:54px; }
 #summary-pass-expiry { left:130.5px; top:212.9px; width:163.8px; height:26.6px; font-size:12.6px; font-family:NablaMaruW4; text-align:left; }
-#skill-panel-before { left:180px; top:863px; width:300px; height:170px; }
-#skill-name-before { left:199px; top:920.8px; width:300px; height:54px; font-size:40px; font-family:NablaMaruW4; text-align:center; }
-#skill-panel-after { left:600px; top:863px; width:300px; height:170px; }
-#skill-name-after { left:619px; top:920.8px; width:300px; height:54px; font-size:40px; font-family:NablaMaruW4; text-align:center; }
 
 #songs-blaster-slot { left:17px; top:1549px; width:340px; height:80px; }
 #result-blaster-slot { left:26.5px; top:1293px; width:255px; height:60px; }
@@ -349,14 +344,12 @@ body { margin:0; width:100%; height:100%; overflow:hidden; font-family:Nabla; co
 .summary-lamp { left:769.5px; top:26.5px; width:135px; height:135px; }
 
 #result-profile-slot { left:42px; top:1355px; width:864px; height:324px; }
-#summary-profile-slot { left:132px; top:234px; width:816px; height:306px; }
+#summary-profile-slot { left:108px; top:212px; width:864px; height:324px; }
 #result-profile { left:0; top:0; width:960px; height:360px; }
 .profile-stickers { left:330px; top:30px; }
 .profile-card { left:30px; top:30px; width:300px; height:300px; }
 .profile-greeting { left:40px; top:30px; width:280px; height:22px; font-size:19px; font-family:NablaMaruW4; }
 .profile-name { left:53px; top:53px; width:254px; height:38px; font-size:30px; font-family:NablaDisplay; text-align:center; }
-.profile-skill-name { left:81.3133333px; top:104.76px; width:226px; height:26px;
-    font-size:15.0588235px; font-family:NablaMaruW4; text-align:center; }
 .profile-force { left:32px; top:236px; width:166px; height:70px; }
 .profile-force-icon { left:34.98px; top:238.57px; width:62.04px; height:52.64px; }
 .profile-force-stars { left:35px; top:287.5px; width:62px; height:18.8px; }

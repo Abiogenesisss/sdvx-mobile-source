@@ -475,10 +475,8 @@ std::string_view buttonHitLabel(int result, bool sCritical) {
 }
 
 std::string_view grade(int score) {
-    constexpr std::array thresholds{9900000, 9800000, 9700000, 9500000, 9300000, 9000000, 8700000, 7500000, 6500000, 0};
-    constexpr std::array<std::string_view, 10> names{"s", "aaa_plus", "aaa", "aa_plus", "aa", "a_plus", "a", "b", "c", "d"};
-    for (size_t i = 0; i < thresholds.size(); ++i) if (score >= thresholds[i]) return names[i];
-    return names.back();
+    constexpr std::array<std::string_view, 10> names{"d", "c", "b", "a", "a_plus", "aa", "aa_plus", "aaa", "aaa_plus", "s"};
+    return names[scoreGrade(score) - 1];
 }
 
 } // namespace
@@ -924,6 +922,8 @@ struct Stage::Impl {
         report.maxChain = stats.maxChain;
         report.judgments = stats.total;
         report.gauge = stats.gauge;
+        // 1804c339e / 1804cfe82 store the play clock divided by the VOX end time, both in seconds.
+        report.progress = std::clamp(static_cast<float>(clock / 1000.) / (static_cast<float>(chart.endMs) * .001f), 0.f, 1.f);
         report.excessive = stats.excessive;
         report.ultra = stats.ultra;
         while (nextGauge < gaugeHistory.size()) gaugeHistory[nextGauge++] = stats.gauge;

@@ -298,6 +298,7 @@ def audio(data, common, override, ffmpeg, work):
             52: (override, "result_force/audio/s151_result_score_move.wav"),
             53: (override, "result_force/audio/s152_result_score_decide.wav"),
             55: (override, "result_force/audio/total_build.wav"),
+            56: (override, "skill_effects/audio/achievement-move.wav"),
             59: (override, "result_force/audio/total_info.wav"),
             85: (override, "entry_original/audio/s205_timer_countdown.wav"),
             87: (override, "caution_original/audio/s207_caution.wav"),

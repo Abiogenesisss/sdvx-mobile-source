@@ -174,6 +174,7 @@ public:
     void setDsp(Dsp process = nullptr, void* context = nullptr);
     void sfx(std::string_view path, float gain = 1, int simultaneous = 8, double offsetMs = 0);
     void prepareSample(std::string_view path, int simultaneous = 8);
+    void stopSample(std::string_view path);
     void startEffectLoop(std::string_view path, float gain, uint64_t loopStartBytes = 0);
     void stopEffectLoop();
     void setGain(float gain);
@@ -233,6 +234,7 @@ struct PlayerCard {
     int crew = 0, style = 0, force = 0;
     int skillLevel = 0;
     int skillTitle = 0;
+    int skillFrame = 0;
 };
 void drawProfileCard(Render&, Rect bounds, const PlayerCard&);
 
@@ -276,12 +278,18 @@ struct PlayOptions {
     }
 };
 
+inline int scoreGrade(int score) {
+    constexpr std::array thresholds{6500000, 7500000, 8700000, 9000000, 9300000, 9500000, 9700000, 9800000, 9900000};
+    return 1 + int(std::upper_bound(thresholds.begin(), thresholds.end(), score) - thresholds.begin());
+}
+
 struct Result {
     bool excessive = false, ultra = false;
     std::string outcome, grade;
     int score = 0, exScore = 0, maxExScore = 0;
     int critical = 0, sCritical = 0, near = 0, error = 0, maxChain = 0, judgments = 0;
     float gauge = 0;
+    double progress = 0;
     std::array<float, 100> gaugeHistory{};
     std::array<std::array<int, 3>, 3> objectCounts{};
     std::array<int, 5> timingCounts{};

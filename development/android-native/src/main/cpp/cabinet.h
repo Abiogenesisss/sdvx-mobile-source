@@ -7,6 +7,7 @@
 #include "cabinet_navigator.h"
 #include "stage.h"
 #include <algorithm>
+#include <map>
 #include <vector>
 
 namespace Rml { class Element; class ElementDocument; }
@@ -85,7 +86,7 @@ private:
     static constexpr int ModeCount = ModeLetters.size();
     static constexpr int NormalMode = 3, PremiumMode = 2, SkillMode = 1, DefaultPaseli = 114514;
     static constexpr double PinTime = 20000, ModeTime = 60000, RoomTime = 90000, SongTime = 60000, ResultTime = 30000, SummaryTime = 12000, ContinueTime = 10000;
-    static constexpr double SkillChangeAt = 220000.0 / 120, SkillTitleTime = 40000;
+    static constexpr double SkillTitleTime = 40000;
     static constexpr double ResultGradeAt = 300;
     static constexpr double SkillBonusWait = 500000.0 / 120, SkillBonusResultWait = 1500000.0 / 120;
     enum class StartType { Light, Standard, Premium, Skill };
@@ -151,6 +152,7 @@ private:
         Selection track;
         std::string recordKey;
         std::array<int, 6> radar{};
+        int musicType = 0;
         bool installed = true;
     };
     struct Song {
@@ -201,7 +203,22 @@ private:
     static constexpr int StickerCell = 25, StickerColumns = 24, StickerRows = 12;
     static constexpr Rect StickerCanvas{416, 300, StickerColumns * StickerCell, StickerRows * StickerCell};
     static constexpr Rect StickerWindow{1072, 246, 850, 774};
-    struct Course { std::string name, set; int level, nameId, seasonId, id; std::vector<std::pair<int,int>> tracks; };
+    struct Course {
+        std::string name, set;
+        int level, nameId, seasonId, id;
+        std::vector<std::pair<int,int>> tracks;
+        bool isNew;
+        int version, type;
+        std::array<int, 3> key() const { return {version, seasonId, id}; }
+    };
+    struct SkillRecord {
+        int score = 0, exScore = 0, grade = 0, achievement = 0, lamp = 0;
+    };
+    struct SkillGroup {
+        int key;
+        std::vector<int> courses;
+        int focus = 0;
+    };
     enum class SkillBonusPhase { Pending, Waiting, Counting, Ready, Closing, Done };
     struct Achievement {
         int id, category, rewardType, reward, prerequisite, goal, parameter, progress = 0;
@@ -277,11 +294,13 @@ private:
     };
     static std::span<const PaymentOffer> modePayments(int mode);
     void startSession(const PaymentOffer& offer);
+    void prepareSkillSelection();
     double paymentModeOutAt() const;
-    bool skillPassed() const;
-    int skillAchievement() const;
+    const SkillRecord& skillRecord(const Course& course) const;
+    int skillFrame(int level) const;
+    void finishSkillCourse();
+    bool skillPassed() const { return skillResult_.lamp >= 2; }
     std::string_view skillResultIntro() const;
-    double skillResultIntroDuration() const;
     int skillBonusRemaining(int amount) const;
     void finishSummaryCount();
     void enterPinKey(int index);
@@ -380,12 +399,21 @@ private:
     bool uiDirty_ = false;
     std::vector<Song> songs_;
     std::vector<Course> courses_;
-    int courseIndex_ = 0;
+    std::vector<SkillGroup> skillGroups_;
+    bool skillCoursesListed_ = false;
+    int skillGroup_ = 0, skillPreviousGroup_ = 0, skillPreviousRow_ = 0;
+    double skillIntroMs_ = 0, skillReadyMs_ = 0, skillMovedAt_ = -1;
     std::optional<int> activeCourse_;
     int skillLevel_ = 0, skillLevelBefore_ = 0;
     int skillTitle_ = 0, skillTitleBefore_ = 0, skillTitleFocus_ = 0;
-    bool skillLevelChanged_ = false, skillChangePlayed_ = false, skillChangeEndPlayed_ = false;
+    std::map<std::array<int,3>, SkillRecord> skillRecords_;
+    SkillRecord skillResult_;
+    int skillFrame_ = 0, skillFrameBefore_ = 0;
+    bool skillPanelChanged_ = false, skillChangePlayed_ = false, skillChangeEndPlayed_ = false;
+    double skillResultIntroMs_ = 0, skillChangeAt_ = 0, skillChangeEnd_ = 0;
     bool skillFailureSpoken_ = false, skillTitleHandled_ = false;
+    int skillRateShown_ = -1;
+    double skillRateDoneAt_ = -1;
     double skillTitleAt_ = -1, skillTitleFocusAt_ = -1, skillTitleDecidedAt_ = -1;
     std::vector<std::pair<int, int>> clearedSkillCourses_;
     SkillBonusPhase skillBonusPhase_ = SkillBonusPhase::Pending;
