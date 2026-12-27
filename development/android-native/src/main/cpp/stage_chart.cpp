@@ -308,7 +308,8 @@ StageChart::StageChart(const nlohmann::json& source, bool mirror, bool excessive
     std::vector<std::array<int, 3>> holdTicks;
     const auto& events = source.at("events");
     const auto buttonTrack = [](int track) { return track == 2 ? 4 : track == 7 ? 5 : track - 3; };
-    std::array<int, 6> buttonMap = mirror ? std::array{3, 2, 1, 0, 5, 4} : std::array{0, 1, 2, 3, 4, 5};
+    constexpr std::array reflected{3, 2, 1, 0, 5, 4};
+    auto buttonMap = mirror ? reflected : std::array{0, 1, 2, 3, 4, 5};
     std::minstd_rand random(seed);
     if (randomMode == 1 || randomMode == 3) {
         std::shuffle(buttonMap.begin(), buttonMap.begin() + 4, random);
@@ -405,14 +406,16 @@ StageChart::StageChart(const nlohmann::json& source, bool mirror, bool excessive
         const int tick = row.at("tick").get<int>();
         const double time = row.at("time_ms").get<double>();
         const auto& fields = row.at("fields");
+        const bool flip = row.value("flip", false);
         if (track == 1 || track == 8) {
-            const bool swapped = laserMirrors[eventIndex];
+            const int version = row.value("vox_version", voxVersion);
+            const bool swapped = laserMirrors[eventIndex] != flip;
             const int side = (track == 1 ? 0 : 1) ^ int(swapped);
             const float range = laserScales[eventIndex];
             const auto& coordinate = fields.at(0);
             float normalized = coordinate.is_number() ? coordinate.get<float>() : std::stof(coordinate.get_ref<const std::string&>());
             // VOX 1802d2b90 uses 7-bit coordinates before v12 and floats from v12 onward.
-            if (voxVersion < 12) normalized = normalized == 63 || normalized == 64 ? .5f : normalized / 127.f;
+            if (version < 12) normalized = normalized == 63 || normalized == 64 ? .5f : normalized / 127.f;
             const float position = (normalized - .5f) * range + .5f;
             const int type = value(fields, 1);
             // A section boundary inside the notice window belongs to the same phrase.
@@ -421,13 +424,13 @@ StageChart::StageChart(const nlohmann::json& source, bool mirror, bool excessive
             const bool phraseHead = startsPhrase && (!laserEnd[side] || time - *laserEnd[side] >= laserNoticeLeadMs);
             // VOX 1802d50d0/1802d5186 parse the explicit tick interval into offset 0x3c.
             LaserPoint point{time, swapped ? 1 - position : position, tick, range, value(fields, 3), phraseHead,
-                value(fields, voxVersion >= 13 ? 9 : 8), startsPhrase, sectionStart[side]};
+                value(fields, version >= 13 ? 9 : 8), startsPhrase, sectionStart[side]};
             if (phraseHead) laserStarts.emplace_back(side, time);
             if (type != 1 && previous[side]) {
                 const auto start = *previous[side];
                 // BuildTumami 180458290 folds small legacy coordinate differences.
                 // A coincident tail marker must keep the preceding endpoint.
-                if (voxVersion < 12 && start.tick == tick && std::abs(point.position - start.position) <= .020685039f * range)
+                if (version < 12 && start.tick == tick && std::abs(point.position - start.position) <= .020685039f * range)
                     point.position = start.position;
                 const size_t id = lasers.size();
                 const StageLaser laser{side, start, point, time};
@@ -442,7 +445,8 @@ StageChart::StageChart(const nlohmann::json& source, bool mirror, bool excessive
             continue;
         }
         if (track < 2 || track > 7) throw std::runtime_error("Invalid VOX button track");
-        const int button = superRandom ? buttonLanes[eventIndex] : buttonMap[buttonTrack(track)];
+        const int lane = superRandom ? buttonLanes[eventIndex] : buttonMap[buttonTrack(track)];
+        const int button = flip ? reflected[lane] : lane;
         const auto tail = row.find("hold_end");
         const bool hold = tail != row.end();
         const double end = hold ? tail->at("time_ms").get<double>() : time;
@@ -631,6 +635,17 @@ StageChart::StageChart(const nlohmann::json& source, bool mirror, bool excessive
     }
     stats_.total = totalChips_ + sustained;
     stats_.maxEx = 5 * totalChips_ + 2 * sustained;
+    if (const auto sections = source.find("score_sections"); sections != source.end()) {
+        for (const auto& start : *sections) scoreSections_.push_back({start.get<double>(), {}, {}});
+        for (const auto& note : notes)
+            if (!note.longNote) scoreSection(note.start).points.push_back({note.start, true});
+        for (const auto& check : checks_)
+            if (check.scores) scoreSection(check.time).points.push_back({check.time, false});
+        for (auto& section : scoreSections_) {
+            std::ranges::stable_sort(section.points, {}, &StageScoreSection::Point::time);
+            section.hits.reserve(section.points.size());
+        }
+    }
     // 1804a7ad0 / 1804a9120: PERMISSIVE distributes 110 gauge points
     // across short buttons and slams (weight 1) and sustained checks (0.25).
     gaugeGain_ = permissive_ ? 440.f / std::max(1, (totalChips_ + slams) * 4 + sustained - slams)
@@ -639,6 +654,64 @@ StageChart::StageChart(const nlohmann::json& source, bool mirror, bool excessive
     // 180446714 applies the authored total multiplier on positive gauge changes.
     gaugeGain_ *= gaugeMultiplier;
     ultraGain_ *= gaugeMultiplier;
+}
+
+void StageChart::replaceFuture(StageChart&& prepared, size_t nextTurn) {
+    // During the empty bridge the completed notes and checkpoints form a
+    // shared prefix. Carry their live flags over without judging them again.
+    size_t noteCount = 0;
+    for (const auto& button : buttons_) noteCount += button.nextChip + button.nextHold;
+    const size_t laserCount = knobs_[0].nextLaser + knobs_[1].nextLaser;
+    std::copy_n(notes.begin(), noteCount, prepared.notes.begin());
+    std::copy_n(lasers.begin(), laserCount, prepared.lasers.begin());
+    std::copy_n(checks_.begin(), nextCheck_, prepared.checks_.begin());
+    autoFeedback_.samples.clear();
+    autoFeedback_.slams.clear();
+    notes.swap(prepared.notes);
+    lasers.swap(prepared.lasers);
+    checks_.swap(prepared.checks_);
+    for (size_t i = nextTurn; i < scoreSections_.size(); ++i)
+        std::swap(scoreSections_[i], prepared.scoreSections_[i]);
+
+    // Retain physical button state and the confirmed knob clock. Resume each
+    // sorted lane at its first unplayed object, including unused input windows.
+    const auto resume = [](const auto& ids, size_t first) {
+        return size_t(std::ranges::lower_bound(ids, first) - ids.begin());
+    };
+    for (size_t i = 0; i < buttons_.size(); ++i) {
+        auto& button = buttons_[i];
+        button.chips.swap(prepared.buttons_[i].chips);
+        button.holds.swap(prepared.buttons_[i].holds);
+        button.holdWindows.swap(prepared.buttons_[i].holdWindows);
+        button.nextChip = resume(button.chips, noteCount);
+        button.nextHold = resume(button.holds, noteCount);
+        button.nextWindow = resume(button.holdWindows, nextCheck_);
+    }
+    for (size_t i = 0; i < knobs_.size(); ++i) {
+        auto& knob = knobs_[i];
+        knob.lasers.swap(prepared.knobs_[i].lasers);
+        knob.tracks.swap(prepared.knobs_[i].tracks);
+        knob.slams.swap(prepared.knobs_[i].slams);
+        knob.nextLaser = knob.display.nextLaser = resume(knob.lasers, laserCount);
+        knob.nextTrack = resume(knob.tracks, nextCheck_);
+        knob.nextSlam = resume(knob.slams, nextCheck_);
+    }
+
+    endMs = prepared.endMs;
+    tempos_.swap(prepared.tempos_);
+    scroll_.swap(prepared.scroll_);
+    tiltCurves_.swap(prepared.tiltCurves_);
+    barLines.swap(prepared.barLines);
+    laserStarts.swap(prepared.laserStarts);
+    cues.swap(prepared.cues);
+    // Preset banks and tick resolution are shared across the match. The
+    // longest serial FX buffer on each physical button can change on MIRROR.
+    intermediatePcm_.swap(prepared.intermediatePcm_);
+    stats_.total = prepared.stats_.total;
+    stats_.maxEx = prepared.stats_.maxEx;
+    totalChips_ = prepared.totalChips_;
+    gaugeGain_ = prepared.gaugeGain_;
+    ultraGain_ = prepared.ultraGain_;
 }
 
 double StageChart::timeAt(double tick) const {
@@ -761,7 +834,7 @@ void StageChart::setFeedback(int button, int result) {
 
 void StageChart::judgeChip(StageNote& note, int result) {
     note.judged = true;
-    record(result, ChipObject);
+    record(result, ChipObject, note.start);
     setFeedback(note.button, result);
 }
 
@@ -830,7 +903,7 @@ void StageChart::matchHold(Button& button, double time) {
         if (!point.resolved) {
             if (*button.holdPressedAt < notes[point.object].holdOpens) break;
             point.resolved = true;
-            record(judgmentCritical, HoldObject);
+            record(judgmentCritical, HoldObject, point.time);
         }
         ++button.nextWindow;
     }
@@ -928,11 +1001,11 @@ const StageLaser* StageChart::matchSlam(int side, int direction, double time) {
         if (!incomingHead && hit.start.sectionStart != current->start.sectionStart) continue;
         if (incomingHead && outgoing && !outgoing->queued) {
             // Settle the older note first even if the next turn has already arrived.
-            pendingResults_.push_back({outgoing, 0, LaserObject, true});
+            pendingResults_.push_back({outgoing, 0, LaserObject, true, outgoing->time});
             outgoing->queued = true;
         }
         check.resolved = hit.slamHit = true;
-        if (!check.queued) record(judgmentCritical, LaserObject, true);
+        if (!check.queued) record(judgmentCritical, LaserObject, check.time, true);
         if (incomingHead) {
             advanceKnob(side, knob, time, time, true);
         } else if (time >= hit.start.time) {
@@ -1179,7 +1252,7 @@ void StageChart::advance(double time) {
         auto& check = checks_[nextCheck_++];
         const int result = judge(check);
         if (check.scores && result != 0)
-            record(result, check.type >= Track ? LaserObject : HoldObject, check.type == Slam);
+            record(result, check.type >= Track ? LaserObject : HoldObject, check.time, check.type == Slam);
     }
     flushLaserResults();
     for (int i = 0; i < 6; ++i) {
@@ -1239,7 +1312,7 @@ int StageChart::judge(Checkpoint& check) {
     }
     if (check.resolved || check.queued) return 0;
     if (!check.contacted && knobs_[lasers[check.object].side].confirmedAt < check.deadline) {
-        pendingResults_.push_back({&check, 0, LaserObject, check.type == Slam});
+        pendingResults_.push_back({&check, 0, LaserObject, check.type == Slam, check.time});
         check.queued = true;
         return 0;
     }
@@ -1258,32 +1331,49 @@ void StageChart::flushLaserResults() {
             result = hit ? judgmentCritical : judgmentMiss;
             entry.waiting->resolved = true;
         }
-        applyResult(result, entry.kind, entry.slam);
+        applyResult(result, entry.kind, entry.objectMs, entry.slam);
         pendingResults_.pop_front();
     }
 }
 
-void StageChart::record(int result, Kind kind, bool slam) {
-    if (pendingResults_.empty()) applyResult(result, kind, slam);
-    else pendingResults_.push_back({nullptr, result, kind, slam});
+StageScoreSection& StageChart::scoreSection(double objectMs) {
+    const auto next = std::ranges::upper_bound(scoreSections_, objectMs, {}, &StageScoreSection::startMs);
+    return next == scoreSections_.begin() ? scoreSections_.front() : *std::prev(next);
 }
 
-void StageChart::applyResult(int result, Kind kind, bool slam) {
+void StageChart::record(int result, Kind kind, double objectMs, bool slam) {
+    if (pendingResults_.empty()) applyResult(result, kind, objectMs, slam);
+    else pendingResults_.push_back({nullptr, result, kind, slam, objectMs});
+}
+
+void StageChart::applyResult(int result, Kind kind, double objectMs, bool slam) {
     ++results_[kind][result];
     const bool chip = kind == ChipObject;
     const bool hit = result >= 2 && result <= 8;
     const bool near = result == 2 || result == 8;
-    if (hit) {
-        if (near) ++stats_.near;
+    // 180449a10..449c15 indexes the combo snapshot by the object's
+    // authored time. An early first hit belongs to the incoming turn.
+    auto* current = &stats_;
+    if (!scoreSections_.empty()) {
+        auto& section = scoreSection(objectMs);
+        section.hits.push_back({static_cast<uint8_t>(result), chip});
+        current = &section.score;
+        if (!hit) ++stats_.errors;
+        else if (near) ++stats_.near;
         else ++stats_.critical;
-        stats_.lastHitChain = ++stats_.chain;
-        stats_.lastHitGold = stats_.errors == 0;
-        if (stats_.chain > stats_.maxChain && stats_.chain % 100 == 0)
-            stats_.milestoneGold = stats_.lastHitGold;
-        stats_.maxChain = std::max(stats_.maxChain, stats_.chain);
+    }
+    if (hit) {
+        if (near) ++current->near;
+        else ++current->critical;
+        current->lastHitChain = ++current->chain;
+        current->lastHitGold = current->errors == 0;
+        if (current->chain > current->maxChain && current->chain % 100 == 0)
+            current->milestoneGold = current->lastHitGold;
+        current->maxChain = std::max(current->maxChain, current->chain);
+        stats_.maxChain = std::max(stats_.maxChain, current->maxChain);
     } else {
-        ++stats_.errors;
-        stats_.chain = 0;
+        ++current->errors;
+        current->chain = 0;
     }
     if (failedRate_) return;
     if (permissive_) {
@@ -1349,7 +1439,8 @@ ClearType StageChart::clearType(bool showS, bool forcedCrash) const {
     return permissive_ || stats_.excessive || stats_.gauge >= .7 ? ClearType::Complete : ClearType::Crash;
 }
 
-void StageChart::processAudio(float* samples, int frames, int64_t firstFrame, std::span<const int16_t> dryPcm) {
+void StageChart::processAudio(float* samples, int frames, int64_t firstFrame,
+                              std::span<const int16_t> dryPcm, int64_t dryFirstFrame) {
     struct Biquad {
         float b0 = 0, b1 = 0, b2 = 0, a1 = 0, a2 = 0;
         float apply(float sample, FilterHistory& history) const {
@@ -1514,8 +1605,8 @@ void StageChart::processAudio(float* samples, int frames, int64_t firstFrame, st
         }
     }
     if (!active) return;
-    const auto pcm = [dryPcm](int64_t frame, int channel) {
-        const auto index = frame * 2 + channel;
+    const auto pcm = [dryPcm, dryFirstFrame](int64_t frame, int channel) {
+        const auto index = (frame - dryFirstFrame) * 2 + channel;
         return index >= 0 && static_cast<uint64_t>(index) < dryPcm.size() ? dryPcm[index] / 32768.f : 0.f;
     };
     for (int i = 0; i < frames; ++i) {

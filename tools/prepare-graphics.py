@@ -46,12 +46,13 @@ def cabinet(data, common, override):
     run("prepare-cabinet-afp", ver07, common, "menu")
     run("prepare-cabinet-afp", ver07, override, "title_original", "cabinet", "track_entry", "track_header",
         "track_intro", "payment", "player_card", "matching", "settings", "skill_selector",
-        "skill_effects", "skill_effects/windows", "ex_track")
+        "skill_effects", "skill_effects/windows", "ex_track", "blaster")
     run("compile-entry-flow", ver07, override)
     for part in ("timer", "entry", "songs", "loading", "selection"):
         run("compile-cabinet-corrections", ver07, override, "--part", part)
     run("compile-result-original", data, override)
     run("compile-result-rewards", data, override, data)
+    run("prepare-megamix-ui", ver07, override)
     run("compile-generator-interaction", graphics, override / "generator_vii")
     run("compile-room-assets", graphics, override)
     cabinet_art(graphics, common, override)
@@ -214,7 +215,35 @@ def scenes(data, override, index):
         spec.prepare_scenes(package, package("gmbg_diver_tex") / "tex", songs, selected, live2d, index.publish)
 
 
+def decode_wav(payload, target, ffmpeg):
+    target.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run([ffmpeg, "-nostdin", "-v", "error", "-y", "-i", "pipe:0",
+                    "-ac", "2", "-ar", "44100", "-c:a", "pcm_s16le", target],
+                   input=payload, check=True)
+
+
+def megamix_match_audio(sound, override, ffmpeg, system):
+    # 0x180642780 assigns bank numbers. The room and lottery scenes still
+    # select ver6 entries, including se_01_short003 (room code complete).
+    target = override / "megamix/match/sound"
+    read_bank = import_module("extract-audio-bank").read_bank
+    for bank, entry, name in (
+        ("bgm_00", "m15_matching_arena", "arena"),       # 8:12, loop at frame 68727
+        ("se_01_short", "se_01_short003", "room-full"),  # 10:2
+        ("se_02_in", "se_02_in003", "room-in"),          # 11:2
+        ("se_05_decide", "se_05_decide007", "mode-out"), # 18:6
+        ("se_09_loop", "se_09_loop001", "lottery-loop"), # 22:0
+    ):
+        source = sound / "ver6" / f"{bank}.s3p"
+        payload = next(data for meta, data in read_bank(source) if meta["name"] == entry)
+        decode_wav(payload, target / f"{name}.wav", ffmpeg)
+    # 0x1800b5bac, 0x180180453, 0x1800b7ed0 and 0x1800b7f1c.
+    for index, name in ((40, "skip"), (43, "join"), (194, "lottery-flame"), (188, "lottery-success")):
+        decode_wav(system.read_file(system.filenames[index]), target / f"{name}.wav", ffmpeg)
+
+
 def audio(data, common, override, ffmpeg, work):
+    run("prepare-megamix-audio", data, override)
     from bemani.format import TwoDX
 
     sound = data / "sound"
@@ -260,6 +289,7 @@ def audio(data, common, override, ffmpeg, work):
         for index, (source, target) in enumerate((("s", "s"), ("aaa+", "aaa_plus"), ("aaa", "aaa")), 1)
     ])
     copy(work / "se_ver7_01_short/se_01_short001_modeselect.wav", override, "entry_flow/mode.wav")
+    copy(work / "se_ver7_05_decide/se_05_decide001_low.wav", override, "megamix/sound/card.wav")
     copy(work / "se_ver7_08_big/se_08_big01_main_ready.wav", override, "stage_ready/ready.wav")
     copy(work / "se_ver7_08_big/se_08_big04_endscene.wav", override, "entry_flow/ending.wav")
     copy(work / "se_ver7_04_cursor/se_04_cursor001_modeselect.wav", common, "crew/cursor.wav")
@@ -277,9 +307,18 @@ def audio(data, common, override, ffmpeg, work):
         ("fs00_virtical_se01", override, "stage/sound/virtical_shot.wav"),
     ])
     export_bank(sound / "ver6/se_08_big.s3p", [
+        ("se_08_big007", override, "megamix/sound/turn.wav"),
         ("se_08_big008", common, "stage/sound/se_08_big008.wav"),
         ("se_08_big009", override, "generator_vii/roll.wav"),
         ("se_08_big010", override, "generator_vii/get.wav"),
+    ])
+    export_bank(sound / "ver6/se_01_short.s3p", [
+        ("se_01_short005", override, "megamix/sound/option.wav"),
+        ("se_01_short010", override, "megamix/sound/gear-set.wav"),
+        ("se_01_short011", override, "megamix/sound/gear-cancel.wav"),
+    ])
+    export_bank(sound / "ver6/se_02_in.s3p", [
+        ("se_02_in008", override, "megamix/sound/result.wav"),
     ])
     export_bank(sound / "ver6/se_11_skiana.s3p", [
         (f"se_11_skiana{index:03}", override, f"skill_effects/audio/{name}.wav")
@@ -303,6 +342,8 @@ def audio(data, common, override, ffmpeg, work):
             85: (override, "entry_original/audio/s205_timer_countdown.wav"),
             87: (override, "caution_original/audio/s207_caution.wav"),
             97: (override, "entry_original/audio/s221_general_waiting_loop_02.wav"),
+            150: (override, "megamix/sound/decide.wav"),
+            195: (override, "megamix/sound/reorder.wav"),
             183: (override, "result_force/audio/class.wav"),
             184: (override, "result_force/audio/plus.wav"),
             185: (override, "result_force/audio/level.wav"),
@@ -310,12 +351,10 @@ def audio(data, common, override, ffmpeg, work):
         "sys_sd_credit": {0: (common, "flow/coin.wav"), 1: (override, "payment/audio/paseli-ok.wav")},
     }.items():
         archive = TwoDX((sound / (bank + ".2dx")).read_bytes())
+        if bank == "sys_sd":
+            megamix_match_audio(sound, override, ffmpeg, archive)
         for index, (root, name) in destinations.items():
-            target = root / name
-            target.parent.mkdir(parents=True, exist_ok=True)
-            subprocess.run([ffmpeg, "-nostdin", "-v", "error", "-y", "-i", "pipe:0",
-                            "-ac", "2", "-ar", "44100", "-c:a", "pcm_s16le", target],
-                           input=archive.read_file(archive.filenames[index]), check=True)
+            decode_wav(archive.read_file(archive.filenames[index]), root / name, ffmpeg)
     archive = TwoDX((sound / "sys_sd.2dx").read_bytes())
     for index, name in ((93, "bonus-out"), (124, "skill-change-end"), (71, "title-cursor"), (62, "title-decide")):
         (override / f"skill_effects/audio/{name}.wav").write_bytes(archive.read_file(archive.filenames[index]))

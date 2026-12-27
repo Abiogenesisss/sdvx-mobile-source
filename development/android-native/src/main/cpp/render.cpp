@@ -1069,6 +1069,10 @@ struct Render::Impl {
             if (face != body && face != korean) return glyph(body, size, code, outlineWidth);
             if (face == body && fonts[korean].face && FT_Get_Char_Index(fonts[korean].face, code))
                 return glyph(korean, size, code, outlineWidth);
+            // The HDD Maru and Korean fonts omit the Latin ü in FLügeL.
+            constexpr int display = static_cast<int>(TextFont::Display);
+            if (face == body && fonts[display].face && FT_Get_Char_Index(fonts[display].face, code))
+                return glyph(display, size, code, outlineWidth);
         }
         if (!font) return {};
         FT_Set_Pixel_Sizes(font, 0, size);

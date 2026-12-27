@@ -74,6 +74,7 @@ std::string outcomeAsset(std::string_view outcome) {
 
 
 std::string bpmString(const Selection& track) {
+    if (track.megamix) return "???";
     char result[32];
     if (track.bpmMin != track.bpmMax)
         std::snprintf(result, sizeof(result), "%g–%g", track.bpmMin / 100., track.bpmMax / 100.);
@@ -143,6 +144,7 @@ void Cabinet::draw(double nowMs) {
         const double elapsed = nowMs - coveredAt_;
         if (settingsReturn_ == Page::Songs) drawSongs(elapsed);
         else if (settingsReturn_ == Page::Matching) drawMatching(elapsed);
+        else if (settingsReturn_ == Page::Matchmake) drawMegamixMatch();
         else drawRoom(nowMs - roomStarted_);
         flushLabels();
         const double opening = render_.afpDuration("selection_ui", "lane_preview", "in");
@@ -156,8 +158,7 @@ void Cabinet::draw(double nowMs) {
     // NEXT AREA replaces the full canvas with opaque bg_iseki during its
     // entrance and hold. Keep drawing the destination under the exit AFP.
     if (transition_ && transition_->kind == TransitionKind::NextArea
-        && transition_->phase == TransitionPhase::Covering
-        && nowMs - transition_->started < transition_->inMs + transition_->holdMs) {
+        && transition_->phase != TransitionPhase::Opening) {
         drawTransition(*transition_, nowMs - transition_->started);
         return;
     }
@@ -323,14 +324,20 @@ void Cabinet::drawScene(double elapsed) {
     case Page::Mode: drawMode(elapsed); break;
     case Page::Skill: drawSkill(elapsed); break;
     case Page::Credit: drawCredit(elapsed); break;
+    case Page::MixFormat: drawMegamixFormat(); break;
+    case Page::Matchmake: drawMegamixMatch(); break;
     case Page::Songs: drawSongs(elapsed); break;
     case Page::Matching: drawMatching(elapsed); break;
     case Page::Result:
         drawResult(elapsed);
         if (elapsed < resultShineDuration_ && !characterView_ && !(held_[FXL] && held_[FXR]))
             render_.afp("result_grade", resultShine_, resultShineClip(), elapsed, false, Screen);
+        if (blasterUnlock_ && blasterUnlock_->opened >= 0) drawBlasterUnlock();
         break;
-    case Page::Summary: drawSummary(elapsed); break;
+    case Page::Summary:
+        if (megamix_) drawMegamixResult(elapsed);
+        else drawSummary(elapsed);
+        break;
     case Page::Exit: drawExit(elapsed); break;
     case Page::Saved: {
         art("bg_iseki", Screen);
@@ -551,10 +558,15 @@ void Cabinet::footer(bool result) {
     const auto page = lanePreview_ ? settingsReturn_ : premiumExit() ? Page::Songs : page_;
     const double entered = lanePreview_ ? coveredAt_ : entered_;
     const bool practice = practiceUntil_ > 0 && (page == Page::Songs || page == Page::Matching || page == Page::Result);
-    double deadline = entered + SongTime;
+    double deadline = entered + songTime();
     switch (page) {
     case Page::Pin: deadline = entered_ + PinTime; break;
     case Page::Mode: case Page::Credit: deadline = modeStarted_ + ModeTime; break;
+    case Page::MixFormat: case Page::Matchmake: {
+        const auto& match = megamix_->match;
+        deadline = match.deadline + (match.joinedAt < 0 ? 0 : now_ - match.joinedAt);
+        break;
+    }
     case Page::Room: deadline = roomStarted_ + RoomTime; break;
     case Page::Skill: deadline = entered_ + skillReadyMs_ + SongTime; break;
     case Page::Exit: deadline = entered_ + ContinueTime; break;
@@ -566,7 +578,8 @@ void Cabinet::footer(bool result) {
     default: break;
     }
     if (practice) deadline = practiceUntil_;
-    const int time = static_cast<int>(std::ceil(std::max(0., deadline - now_) / 1000));
+    const int remaining = static_cast<int>(std::ceil(std::max(0., deadline - now_) / 1000));
+    const int time = practice ? remaining : std::min(99, remaining); // 18025fae5..18025faf8
     const auto digit=[](int n){return "cabinet_timer/num_time_"+std::to_string(n)+".png";};
     Bindings digits=practice ? Bindings{{"timer_1000_usr",digit(time/600%10)},{"timer_0100_usr",digit(time/60%10)},
         {"timer_0010_usr",digit(time%60/10)},{"timer_0001_usr",digit(time%10)}}
@@ -719,6 +732,15 @@ void Cabinet::drawSubscreenHeader(bool room) {
     field("subscreen-back-icon", "‹");
     field("subscreen-back-label", "返回");
     flushLabels();
+    if (page_ == Page::Settings && settingsReturn_ == Page::Matchmake) {
+        render_.afp("subscreen", "tab_option", "selected", 0, false, {131,23,250,90});
+        return;
+    }
+    if (page_ == Page::Stage && megamix_) {
+        render_.afp("megamix/pad", "tab_megamix", "selected", 0, false, {131,23,250,90});
+        render_.afp("subscreen", "tab_option", "idle", 0, false, {385,23,250,90});
+        return;
+    }
     constexpr std::array roomTabs{"tab_home", "tab_crew", "tab_apicard", "tab_apiboard", "tab_achive"};
     constexpr std::array playTabs{"tab_home", "tab_option", "tab_search", "tab_achive"};
     for (int tab = 0; tab < (room ? int(roomTabs.size()) : int(playTabs.size())); ++tab)
@@ -843,13 +865,13 @@ static ImageBinding skillPanelBinding(Render& render, int level, int name, int f
     return {target, {0,170,300,-170}, {0,0,300,170}};
 }
 
-static void playProfileCard(Render& render, Rect bounds, const PlayerCard& card) {
+static void playProfileCard(Render& render, Rect bounds, const PlayerCard& card, bool cpu = false) {
     render.afp("result_profile", card.style ? "profile_card_02_gachi" : "profile_card_01_enjoy", "0", 0, false,
         bounds,
         {{"player_name",""},{"player_title",""},{"player_location",""},{"player_force",""},
          {"player_skill",""},
          {"appeal_card",ImageBinding{card.appealImage,{}, {40,40,150,192}}},
-         {"crew_portrait",crewInfo(card.crew).preview}});
+         {"crew_portrait",cpu ? "megamix/psd_crew_cpu.png" : crewInfo(card.crew).preview}});
     const float scale = bounds.w / 300;
     const float panel = card.style ? .4f : .42f;
     drawSkillPanel(render, card.skillLevel, card.skillTitle,
@@ -857,17 +879,20 @@ static void playProfileCard(Render& render, Rect bounds, const PlayerCard& card)
          300 * panel * scale, 170 * panel * scale}, card.skillFrame);
 }
 
-void drawProfileCard(Render& render, Rect bounds, const PlayerCard& card) {
+void drawProfileCard(Render& render, Rect bounds, const PlayerCard& card, bool cpu) {
     const float scale = bounds.w / 300;
-    playProfileCard(render, bounds, card);
-    render.text("よろしくお願いします", bounds.x+10*scale, bounds.y+19*scale, 19*scale,
+    playProfileCard(render, bounds, card, cpu);
+    render.text(cpu ? "NEM-SYS AI TYPE" : "よろしくお願いします", bounds.x+10*scale, bounds.y+19*scale, 19*scale,
                 White, TextAlign::Left, 280*scale, TextFont::MaruGothicW4);
     render.text(card.name,bounds.x+150*scale,bounds.y+53*scale,30*scale,White,TextAlign::Center,254*scale,TextFont::Display);
-    const int force = card.force;
+    drawForceWidget(render, {bounds.x+2*scale,bounds.y+206*scale,166*scale,70*scale}, card.force);
+}
+
+void drawForceWidget(Render& render, Rect widget, int force) {
+    const float scale = widget.w / 166;
     const int band = forceBand(force);
     char emblem[64], value[24];
     std::snprintf(emblem,sizeof(emblem),"result_force/em6_s%02d_i_eab.png",band/4+1);
-    const Rect widget{bounds.x+2*scale,bounds.y+206*scale,166*scale,70*scale};
     render.afp("result_force","force_playdate_s","0",0,false,widget);
     // force_icon_usr's child is a runtime-only empty AFP slot.
     render.image(emblem,{widget.x+2.98f*scale,widget.y+2.57f*scale,62.04f*scale,52.64f*scale});
@@ -1114,7 +1139,10 @@ void Cabinet::drawCredit(double elapsed) {
     const double intro = render_.afpDuration("payment", "paseli_credit", "in");
     const bool leaving = paymentAcceptedAt_ >= 0;
     const double phase = leaving ? now_ - paymentAcceptedAt_ : elapsed;
-    if (!leaving || phase < render_.afpDuration("payment", "paseli_credit", "out"))
+    if (leaving && megamix_ && !paymentCanceled_) {
+        const double change = render_.afpDuration("megamix/match", "paseli_credit", "page_change");
+        render_.afp("megamix/match", "paseli_credit", phase < change ? "page_change" : "page_change_end", phase);
+    } else if (!leaving || phase < render_.afpDuration("payment", "paseli_credit", "out"))
         render_.afp("payment", "paseli_credit", leaving ? "out" : elapsed < intro ? "in" : "loop", phase);
     if (paymentReceiptAt_ >= 0) {
         constexpr auto folder = "entry_checkin";
@@ -1162,9 +1190,16 @@ void Cabinet::drawCredit(double elapsed) {
                 const auto& offer = offers[row];
                 image(".payment-plate", offer.paseli ? "6_pay_fuda_paseli" : "6_pay_fuda_credit");
                 image(".payment-title", offer.titleArt);
-                if (modeIndex_ == PremiumMode) {
+                if (modeIndex_ == BlasterMode) {
+                    text(".payment-premium-one", "必ず4曲遊べます。");
+                    text(".payment-premium-two", "「VARIANT POWER」が貯まりやすくなります。");
+                } else if (modeIndex_ == PremiumMode) {
                     text(".payment-premium-one", "10分間レベル制限無く楽曲が遊べます。");
                     text(".payment-premium-two", "「演奏途中終了機能」や「リトライ機能」が使えます。");
+                } else if (modeIndex_ == MegamixMode) {
+                    // 18097e490, local payment description for one complete battle.
+                    text(".payment-premium-one", "「メガミックスバトル」を");
+                    text(".payment-premium-two", "1試合プレーすることができます。");
                 } else if (modeIndex_ == NormalMode || modeIndex_ == SkillMode) {
                     const bool standard = offer.titleArt == "6_pay_text_01b";
                     text(".payment-description", modeIndex_ == SkillMode ? "コースを選択してプレーできます"
@@ -1404,7 +1439,7 @@ void drawHorizontalLevel(Render& render, const Selection& track, Rect bounds, fl
 }
 
 void Cabinet::drawNextArea(double elapsed, bool leaving) {
-    const auto& track = chart().track;
+    const auto& track = stageTrack();
     const auto bpm = bpmString(track);
     constexpr int atlasWidth = 660, atlasHeight = 292;
     constexpr auto atlas = "runtime/next-area";
@@ -1431,7 +1466,7 @@ void Cabinet::drawNextArea(double elapsed, bool leaving) {
                 render_.text(field.text, r.w / 2, r.y + field.baseline, field.size,
                              White, TextAlign::Center, r.w, field.font);
             }
-            drawLevelBadge(render_, track.label, track.level, difficulty);
+            if (!track.megamix) drawLevelBadge(render_, track.label, track.level, difficulty);
         });
         nextAreaLabelsReady_ = true;
     }
@@ -1507,7 +1542,7 @@ void Cabinet::drawSongs(double elapsed) {
     render_.afp("menu", "bg_room", "60", elapsed, true);
     const auto best = record(track);
     Bindings digits{{"cursor_level_4c75cdfe4e", ""}};
-    if (!songFocused || song().charts.size() <= 4) digits["tex_arrow_ultlevel_238f6acdae"] = "";
+    if (!songFocused || megamix_ || song().charts.size() <= 4) digits["tex_arrow_ultlevel_238f6acdae"] = "";
     if (!options_.exScore) {
         for (const auto* slot : {"box_score_max_ms_0e94613ae2", "box_score_ex_ms_f14192046d",
                                 "text_maxper_dot_de17a059d3", "text_maxper_1b04e1179b"}) digits[slot] = "";
@@ -1527,7 +1562,7 @@ void Cabinet::drawSongs(double elapsed) {
     if (!songFocused) for (int i=0;i<8;++i) digits["best_"+std::to_string(i)]="";
     render_.afp("menu", "ms_sel", "in_end", 0, false, Screen, digits);
     // ms_sel/gauge_blaster_usr is centered at (187,1589) in its 340x80 frame.
-    drawBlasterGauge(blasterEnergy_, elapsed, false);
+    if (showsBlasterEnergy()) drawBlasterGauge(blasterEnergy_, elapsed, false);
     if (sessionType_ == StartType::Premium)
         render_.image("ex_track/pt_playend.png", {0,1627,502,108});
     if (songFocused) {
@@ -1541,8 +1576,9 @@ void Cabinet::drawSongs(double elapsed) {
     field("songs-charter", track.charter);
     field("songs-illustrator", track.illustrator);
     flushLabels();
-    const auto [begin, end] = chartRange(song(), exChallengeFolder());
+    const auto [begin, end] = chartRange(song(), activeFolderKind());
     for (int i = 0; i < int(song().charts.size()); ++i) {
+        if ((megamix_ || blasterFolder()) && (i < begin || i >= end)) continue;
         const auto& row = song().charts[i].track;
         const float x = 43 + 114.5f * i;
         const bool focused = i == chartIndex_;
@@ -1555,6 +1591,18 @@ void Cabinet::drawSongs(double elapsed) {
     } else render_.image("selection_ui/sel_dmjk.png",{95,243,350,350});
     const int songs=activeFolder_<0?0:int(visibleSongs_.size());
     const auto [position, count] = songListPosition();
+    constexpr auto gateMessage = "runtime/blaster-mask";
+    const auto restriction = blasterRestriction();
+    if (!blasterTargets_.empty() && !restriction.empty() && restriction != blasterMaskText_) {
+        render_.captureImage(gateMessage, 490, 60, [&] {
+            const auto split = restriction.find('\n');
+            render_.text(restriction.substr(0, split), 245, split == restriction.npos ? 38 : 25,
+                         22, White, TextAlign::Center, 490, TextFont::MaruGothicW4);
+            if (split != restriction.npos)
+                render_.text(restriction.substr(split + 1), 245, 51, 22, White, TextAlign::Center, 490, TextFont::MaruGothicW4);
+        });
+        blasterMaskText_ = restriction;
+    }
     constexpr Rect wheelClip{504,147,Width-504,1575};
     render_.pushClip(wheelClip);
     for (int offset=std::max(-6,-(count-1)/2);offset<=std::min(6,count/2);++offset) {
@@ -1576,12 +1624,25 @@ void Cabinet::drawSongs(double elapsed) {
                     {1.f,.48f,.16f,1},TextAlign::Center,326,TextFont::MaruGothicW4);
             }
             drawLevelBadge(render_,row.label,row.level,{RowX,y+75,99,99});
+            if (megamix_ && std::ranges::find(megamix_->own, visibleSongs_[rowIndex], &MegamixCandidate::song)
+                    != megamix_->own.end())
+                ap("megamix/select", "selected", "loop", RowX, y, elapsed, true);
             rowField("wheel-labels", offset + 6, 0, row.title);
             if (std::find(favoriteSongs_.begin(),favoriteSongs_.end(),row.id)!=favoriteSongs_.end())
                 render_.image("selection_ui/icon_favorite.png",{RowX+485,y+8,42,42});
         } else {
             const int folderIndex=index-(activeFolder_>=0 && index>activeFolder_?songs:0);
             const auto& folder=songFolders_[folderIndex];
+            if (folder.kind == FolderKind::BlasterGate) {
+                const Rect panel{RowX, y, 540, 174};
+                if (restriction.empty())
+                    render_.afp("blaster", "panel_blaster", "0", 0, false, panel);
+                else
+                    render_.afp("blaster", "panel_blaster_mask", "0", 0, false, panel,
+                                {{"message", ImageBinding{gateMessage, {0,60,490,-60}, {0,-17,490,60}}}});
+                if (blasterPassActive()) render_.afp("blaster", "bpass_foldar", "loop", elapsed, true, panel);
+                continue;
+            }
             Bindings color;
             if (folder.kind == FolderKind::ExChallenge) {
                 auto& panel = color["panel_mainfolder_71a29b0776"];
@@ -1650,7 +1711,8 @@ void Cabinet::drawSongs(double elapsed) {
     field("songs-packets", std::to_string(packets_));
     field("songs-blocks", std::to_string(blocks_));
     if (!lanePreview_) footer();
-    ap("menu", "operation_ms_sel", "operation_01", 0, 1794, 0);
+    if (!megamix_) ap("menu", "operation_ms_sel", "operation_01", 0, 1794, 0);
+    if (megamix_) { flushLabels(); drawMegamixSelection(); }
     if (sortOpen_ || songConfirm_) { flushLabels(); drawSongOverlay(); }
 }
 
@@ -1681,7 +1743,7 @@ void Cabinet::drawSongOverlay() {
         : options_.excessive ? (options_.ars && !light ? "panel_excessive_ars" : "panel_excessive") : "panel_effective";
     flushLabels();
     render_.image(std::string("selection_ui/")+rate+".png",{461,819,254,36});
-    const auto [begin, end] = chartRange(song(), exChallengeFolder());
+    const auto [begin, end] = chartRange(song(), activeFolderKind());
     for (int i=begin;i<end;++i) {
         const auto& item=song().charts[i].track;
         const Rect box{470+125.f*i,888,110,110};
@@ -1712,13 +1774,13 @@ void Cabinet::drawMatching(double elapsed) {
     const auto speedIntro = render_.afpDuration("matching", "hispeed", "hispeed_in");
     render_.afp("matching", "hispeed", elapsed < speedIntro ? "hispeed_in" : "hispeed_loop",
                 elapsed < speedIntro ? elapsed : elapsed - speedIntro, elapsed >= speedIntro);
-    field("matching-bpm", bpmString(chart().track));
+    field("matching-bpm", bpmString(stageTrack()));
     field("matching-speed", optionLabel(Option::Speed));
     field("matching-credit", "CREDIT: " + std::to_string(credits_));
 }
 
 void Cabinet::drawMatchingPanel(double elapsed, bool departing) {
-    const auto& track = chart().track;
+    const auto& track = stageTrack();
     const bool finalTrack = activeCourse_ ? track_ == int(courses_[*activeCourse_].tracks.size()) : track_ >= 3;
     const std::string trackArt = exTrack() ? "hud/hud_track_05.png"
         : track_ == 3 && !finalTrack ? "hud/hud_track_03.png"
@@ -1742,7 +1804,7 @@ void Cabinet::drawMatchingPanel(double elapsed, bool departing) {
     if (!matchingCardReady_) {
         render_.captureImage(atlas, 960, atlasHeight, [&] {
             drawProfile({0, 0, 960, 360}, false);
-            drawHorizontalLevel(render_, track, difficulty, .75f);
+            if (!track.megamix) drawHorizontalLevel(render_, track, difficulty, .75f);
             // 1803660e0 uses Maru Gothic W4 at 22 for the four song fields.
             for (const auto& field : fields)
                 render_.text(field.value, 0, field.region.y + field.baseline, 22,
@@ -1778,6 +1840,45 @@ void Cabinet::drawMatchingPanel(double elapsed, bool departing) {
         render_.afp("matching", "big_2_ready", elapsed < intro ? "in" : "in_end", elapsed, false, {0, 901, 1080, 500},
             {{"nameplate", binding({0, 0, 960, 360})}, {"level", binding(difficulty)}});
     }
+}
+
+void Cabinet::drawBlasterUnlock() {
+    flushLabels();
+    auto& window = *blasterUnlock_;
+    const auto& track = sessionResults_.back().selection;
+    constexpr auto atlas = "runtime/blaster-unlock";
+    constexpr int height = 320;
+    if (!window.artReady) {
+        render_.captureImage(atlas, 500, height, [&] {
+            const auto label = [&](std::string_view text, float y) {
+                render_.text(text, 2, y + 2, 22, {0,0,0,1}, TextAlign::Left, 496, TextFont::MaruGothicW4);
+                render_.text(text, 0, y, 22, White, TextAlign::Left, 496, TextFont::MaruGothicW4);
+            };
+            label(track.title, 23);
+            label("新しい楽曲がインプットされました", 83);
+            float top = 120;
+            for (const auto& entry : song().charts) {
+                if (!(window.mask & (1 << entry.musicType))) continue;
+                drawHorizontalLevel(render_, entry.track, {0, top, 200, 50}, .75f);
+                top += 50;
+            }
+        });
+        window.artReady = true;
+    }
+    Bindings fields{{"jacket", track.asset(track.jacket)},
+                    {"title", ImageBinding{atlas, {0,height,500,-30}}},
+                    {"message", ImageBinding{atlas, {0,height-30,500,-90}}}};
+    int slot = 0;
+    for (const auto& entry : song().charts) {
+        if (!(window.mask & (1 << entry.musicType))) continue;
+        const float bottom = height - 120.f - 50 * slot;
+        fields["diff_" + std::to_string(++slot)] = ImageBinding{atlas, {0,bottom,200,-50}};
+    }
+    while (slot < 4) fields["diff_" + std::to_string(++slot)] = "";
+    const bool leaving = window.closing >= 0;
+    const auto age = now_ - (leaving ? window.closing : window.opened);
+    const auto clip = leaving ? "out" : age < render_.afpDuration("blaster", "win_music_unlock", "in") ? "in" : "in_end";
+    render_.afp("blaster", "win_music_unlock", clip, age, false, Screen, fields);
 }
 
 void Cabinet::drawResult(double elapsed) {
@@ -1893,7 +1994,7 @@ void Cabinet::drawResult(double elapsed) {
     // 1803ae0e0 advances the saved gauge by 40 hundredths per 120 Hz tick.
     const int addedEnergy = resultRewardsAt_ < 0 ? 0 : int((now_-resultRewardsAt_)*120/1000)*40;
     const int resultEnergy = std::min(blasterEnergy_,resultBlasterBefore_+addedEnergy);
-    if (sessionPaidWithPaseli_ && !activeCourse_)
+    if (showsBlasterEnergy())
         drawBlasterGauge(resultEnergy, elapsed, true);
     flushLabels();
     drawResultProfile("result-profile-slot");
@@ -2131,12 +2232,13 @@ void Cabinet::drawSkillTitleChange() {
 void Cabinet::drawSearch(double elapsed) {
     const auto intro = render_.afpDuration("subscreen", "page_music_search", "in");
     const Song* item = searchMatches_.empty() ? nullptr : &songs_[searchMatches_[searchFocus_]];
-    const int chartCount = item ? chartRange(*item, false).second : 0;
-    const Selection* selected = item ? &item->charts[std::min(chartIndex_, chartCount - 1)].track : nullptr;
+    const auto kind = blasterFolder() ? FolderKind::BlasterGate : FolderKind::All;
+    const auto [begin, end] = item ? chartRange(*item, kind) : std::pair{0, 0};
+    const Selection* selected = item ? &item->charts[std::clamp(chartIndex_, begin, end - 1)].track : nullptr;
     const auto jacket = selected ? selected->asset(selected->jacket) : "subscreen/jacket-empty.png";
     Bindings detail{{"jacket", jacket}};
     for (int i = 0; i < 5; ++i) {
-        detail["level_" + std::to_string(i + 1)] = i < chartCount
+        detail["level_" + std::to_string(i + 1)] = i >= begin && i < end
             ? "song_row/level_small_" + lower(item->charts[i].track.label) + ".png" : "";
     }
     render_.afp("subscreen", "page_music_search", elapsed < intro ? "in" : "in_end", elapsed, false, CrewPanel,
@@ -2147,7 +2249,7 @@ void Cabinet::drawSearch(double elapsed) {
         field("search-artist", selected->artist);
         field("search-charter", selected->charter);
         field("search-illustrator", selected->illustrator);
-        for (int i = 0; i < chartCount; ++i)
+        for (int i = begin; i < end; ++i)
             level(item->charts[i].track.level, {424.f+(i%4)*119,508.f+(i/4)*32,42,17}, true);
     }
     flushLabels();
@@ -2155,15 +2257,15 @@ void Cabinet::drawSearch(double elapsed) {
     const int first = searchFocus_ / 5 * 5;
     for (int index = first; index < std::min(first + 5, int(searchMatches_.size())); ++index) {
         const auto& item = songs_[searchMatches_[index]];
-        const int count = chartRange(item, false).second;
-        const auto& track = item.charts[std::min(chartIndex_, count - 1)].track;
+        const auto [firstChart, count] = chartRange(item, kind);
+        const auto& track = item.charts[std::clamp(chartIndex_, firstChart, count - 1)].track;
         const float y = 216 + (index - first) * 157.5f;
         Bindings row{{"jacket", track.asset(track.jacket)}};
-        for (int i = 0; i < 5; ++i) row["level_" + std::to_string(i + 1)] = i < count
+        for (int i = 0; i < 5; ++i) row["level_" + std::to_string(i + 1)] = i >= firstChart && i < count
             ? "song_row/level_small_" + lower(item.charts[i].track.label) + ".png" : "";
         render_.afp("subscreen", "search_box_fuda", index == searchFocus_ ? "touch" : "release", 0, false,
                     {879,y,1080,150}, row);
-        for (int i = 0; i < count; ++i)
+        for (int i = firstChart; i < count; ++i)
             level(item.charts[i].track.level, {1627.f+(i%2)*142,y+37+(i/2)*33,48,19}, true);
         rowField("search-rows", index - first, 0, track.title);
         rowField("search-rows", index - first, 1, track.artist);
@@ -2339,7 +2441,7 @@ void Cabinet::drawTransition(const Transition& transition, double elapsed) {
     if (transition.kind == TransitionKind::MatchingOut) return;
     const double hold = transition.holdMs;
     if (transition.kind == TransitionKind::NextArea) {
-        const bool leaving = elapsed >= transition.inMs + hold;
+        const bool leaving = transition.phase == TransitionPhase::Opening;
         drawNextArea(leaving ? elapsed - transition.inMs - hold : elapsed, leaving);
         return;
     }
@@ -2368,7 +2470,11 @@ void Cabinet::drawTransition(const Transition& transition, double elapsed) {
        : track_ == 1 ? "track_1st" : track_ == 2 ? "track_2nd" : "track_final", "loop", 405, 946, elapsed, true);
 }
 
-void Cabinet::drawStageShutter(double nowMs) {
+void Cabinet::drawStageShutter(double nowMs, bool subscreen) {
+    if (subscreen) {
+        drawSubscreenHeader(false);
+        return;
+    }
     if (matchingDeparture()) {
         navigator_.draw(CrewScene::Matching);
         const auto elapsed = nowMs - transition_->started;

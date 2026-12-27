@@ -14,9 +14,13 @@ constexpr std::string_view SubscreenChangeSound = "menu/audio/cursor/se_04_curso
 void Cabinet::updateMenuInput() {
     constexpr std::array views{
         "title", "entry", "room", "generator", "generator", "crew", "caution", "mode", "credit",
-        "skill", "songs", "matching", "", "result", "summary", "exit", "", "game-end", "settings"
+        "skill", "songs", "matching", "", "result", "summary", "exit", "", "game-end", "settings",
+        "mix-format", "mix-wait"
     };
-    const auto view = lanePreview_ ? "lane" : page_ == Page::Songs && sortOpen_ ? "sort"
+    const auto view = lanePreview_ ? "lane" : page_ == Page::Songs && megamixLevels() ? "megamix-levels"
+        : page_ == Page::Matchmake && (megamix_->match.phase == MegamixMatch::Phase::RoomCode ||
+            megamix_->match.phase == MegamixMatch::Phase::CloseCode) ? (landscape() ? "mix-keypad" : "mix-code")
+        : page_ == Page::Songs && sortOpen_ ? "sort"
         : page_ == Page::Songs && songConfirm_ ? "difficulty" : views[static_cast<size_t>(page_)];
     auto* next = inputDocument_->GetElementById(view);
     if (inputView_ != next) {
@@ -50,7 +54,7 @@ void Cabinet::updateMenuInput() {
         page.SetClass("premium-end", canEndPremium());
         break;
     case Page::Result: {
-        const bool celebrating = navigator_.celebratingResult();
+        const bool celebrating = navigator_.celebratingResult() || (blasterUnlock_ && blasterUnlock_->opened >= 0);
         page.SetClass("result-character", !celebrating);
         page.SetClass("result-celebrating", celebrating);
         break;
@@ -164,12 +168,34 @@ void Cabinet::menuAction(std::string_view action, int value) {
     else if (action == "payment-choice") {
         const int count = int(modePayments(modeIndex_).size());
         if (value < count || value == 4) { creditFocus_ = value == 4 ? count : value; confirm(); }
+    } else if (action == "mix-format") {
+        auto& m = megamix_->match;
+        if (m.phase != MegamixMatch::Phase::Format ||
+            now_ - m.since < render_.afpDuration("megamix/match", "page_arena", "in")) return;
+        m.local = value != 0;
+        confirm();
+    } else if (action == "mix-digit") matchDigit(value);
+    else if (action == "mix-pad") toggleMatchPad();
+    else if (action == "mix-settings") {
+        if (megamix_->match.phase == MegamixMatch::Phase::RoomCode && megamix_->match.fullAt < 0) openSettings();
     } else if (action == "songs-folder") toggleWheel(Wheel::Folder);
     else if (action == "songs-sort") toggleWheel(Wheel::Sort);
     else if (action == "songs-end") requestPremiumExit();
     else if (action == "settings") openSettings();
     else if (action == "song-wheel") { if (value == 0) confirm(); else rotate(1, value); }
-    else if (action == "songs-difficulty") {
+    else if (action == "megamix-focus") {
+        moveMegamix(1, value - megamix_->focus);
+    } else if (action == "megamix-back") {
+        if (megamix_->canReturnToSongs()) backMegamix();
+    } else if (action == "megamix-level") {
+        moveMegamix(0, value);
+    } else if (action == "megamix-decide") {
+        confirm();
+    } else if (action == "songs-difficulty") {
+        if ((megamix_ || blasterFolder()) && wheel_ == Wheel::Songs) {
+            const auto [begin, end] = chartRange(song(), activeFolderKind());
+            if (value < begin || value >= end) return;
+        }
         if (wheel_ == Wheel::Songs || songConfirm_)
             rotate(0, std::min(value, int(song().charts.size()) - 1) - chartIndex_);
     } else if (action == "songs-jacket" && wheel_ == Wheel::Songs) {
@@ -259,11 +285,16 @@ void Cabinet::menuAction(std::string_view action, int value) {
         for (int index = 0; index < int(achievements_.size()); ++index)
             if (achievements_[index].category == achievementCategory_ && offset-- == 0) { claimAchievement(index); break; }
     } else if (action == "play-tab" || action == "play-home") {
+        if (settingsReturn_ == Page::Matchmake) {
+            if (value == 0 && settingsTab_ != SettingsTab::General) switchSettingsTab(SettingsTab::General);
+            return;
+        }
         if (action == "play-tab" && value == playTab_) {
             if (value == 1 && settingsTab_ != SettingsTab::General) switchSettingsTab(SettingsTab::General);
             return;
         }
         playTab_ = value;
+        if (playTab_ == 2) searchSongs();
         settingsTab_ = SettingsTab::General;
         optionFocus_ = 0;
         bindTarget_ = -1;

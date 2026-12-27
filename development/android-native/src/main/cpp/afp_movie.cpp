@@ -1,8 +1,10 @@
 #include "afp_movie.h"
 
 #include <bit>
+#include <cmath>
 #include <deque>
 #include <nlohmann/json.hpp>
+#include <numbers>
 #include <SDL3/SDL_log.h>
 #include <stdexcept>
 #include <unordered_set>
@@ -171,6 +173,7 @@ struct Movie {
     std::vector<std::string> images;
     double fps;
     Vec2 size;
+    Camera defaultCamera;
 
     Movie(std::string_view path, std::string_view animation, unsigned depth = 0) : folder(path), name(animation) {
         if (depth > 16) throw std::runtime_error("Recursive AFP imports in " + name);
@@ -184,6 +187,9 @@ struct Movie {
         const auto rate = header.u32();
         fps = flags & 2 ? rate / 1024.0 : std::bit_cast<float>(rate);
         if (!(fps > 0) || size.x <= 0 || size.y <= 0) throw std::runtime_error("Invalid AFP dimensions or frame rate");
+        // afp-core 18001e6f0 / 18001ddb0 use a 55 degree horizontal field of view.
+        const double focal = size.x * .5 / std::tan(55. * std::numbers::pi / 360.);
+        defaultCamera = {size.x * .5, size.y * .5, -focal, focal};
         const auto rootOffset = Bytes{raw, 36}.u32();
         header.at = 48;
         const auto stringOffset = header.u32(), stringSize = header.u32();
@@ -197,7 +203,7 @@ struct Movie {
             const auto id = exported.u16(), symbol = exported.u16();
             exports.emplace(strings.string(symbol), id);
         }
-        root = timeline(std::string_view(raw).substr(rootOffset));
+        root = timeline(std::string_view(raw).substr(rootOffset), true);
         Bytes importHeaders{raw, importsOffset}, importEntries{raw, importsOffset + size_t(importCount) * 4};
         for (size_t i = 0; i < importCount; ++i) {
             const auto library = strings.string(importHeaders.u16());
@@ -591,7 +597,7 @@ struct Movie {
         return p;
     }
 
-    Timeline timeline(std::string_view data) {
+    Timeline timeline(std::string_view data, bool isRoot = false) {
         Bytes header{data, 2};
         const auto labelCount = header.u16();
         const auto frameCount = header.u32(), tagCount = header.u32();
@@ -650,7 +656,13 @@ struct Movie {
             }
             case 0x88: {
                 const auto flags = fields.u16();
-                fields.u16();
+                const auto cameraId = fields.u16();
+                // afp-core 180044bed keeps the active projection for a child
+                // camera with ID zero. Projecting here would flatten nested Z.
+                if (!isRoot && cameraId == 0) {
+                    result.tags.emplace_back();
+                    break;
+                }
                 Camera camera{};
                 if (flags & 1) {
                     camera.x = fields.i32() / 20.0;
@@ -1113,8 +1125,8 @@ struct AfpMovie::Impl {
         }
         auto projection = std::array{matrix[0], matrix[3], matrix[9],
                                      matrix[1], matrix[4], matrix[10], 0., 0., 1.};
-        if (perspective && camera) {
-            const auto [cx, cy, cz, focal] = *camera;
+        if (perspective) {
+            const auto [cx, cy, cz, focal] = camera ? *camera : movie.defaultCamera;
             const double depth = matrix[11] - cz;
             projection = {focal * matrix[0] + cx * matrix[2], focal * matrix[3] + cx * matrix[5],
                           focal * (matrix[9] - cx) + cx * depth,
@@ -1285,8 +1297,6 @@ struct AfpMovie::Impl {
         } else if (instance.timeline) {
             for (const auto& child : instance.children) {
                 if (&instance == &root && !rootInstance.empty() && child->name != rootInstance) continue;
-                // A camera belongs to its clip. Project that clip's children locally
-                // before applying its placement in the containing camera's view.
                 draw(render, *child, instance.camera ? Identity : matrix, instance.camera ? false : perspective,
                      multiply, add, shift, blend, masks, bounds, bindings, bindingName, plane, opacity,
                      filter, parentPath, pathBinding, instance.camera ? &*instance.camera : camera,

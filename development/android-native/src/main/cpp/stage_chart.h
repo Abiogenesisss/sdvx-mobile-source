@@ -40,6 +40,17 @@ struct StageScore {
     bool excessive = false, ultra = false;
 };
 
+// Optional song sections keep the authored times for opponent playback,
+// the actual judgment order and the chain for that turn.
+struct StageScoreSection {
+    struct Point { double time; bool chip; };
+    struct Hit { uint8_t judgment; bool chip; };
+    double startMs;
+    std::vector<Point> points;
+    std::vector<Hit> hits;
+    StageScore score{};
+};
+
 struct StageNote {
     int button;
     double start, end;
@@ -115,8 +126,10 @@ public:
     void release(int button, double time);
     const StageLaser* rotate(int side, float delta, double time, bool discreteCounts = true);
     void clearInputs(double time);
+    // Between turns, with the audio callback suspended and the same played prefix.
+    void replaceFuture(StageChart&& prepared, size_t nextTurn);
     void processAudio(float* samples, int frames, int64_t firstFrame,
-                      std::span<const int16_t> dryPcm);
+                      std::span<const int16_t> dryPcm, int64_t dryFirstFrame = 0);
 
     float cursor(int side) const { return knobs_[side].display.position; }
     std::optional<float> cursorForDraw(int side, double time) const;
@@ -132,6 +145,7 @@ public:
     bool failedRate() const { return failedRate_; }
     void forceCrash() { stats_.gauge = 0; failedRate_ = true; }
     const StageScore& stats() const { return stats_; }
+    std::span<const StageScoreSection> scoreSections() const { return scoreSections_; }
     int score() const;
     int exScore() const;
     ClearType clearType(bool showS, bool forcedCrash) const;
@@ -211,8 +225,9 @@ private:
     void flushLaserResults();
     int judge(Checkpoint& checkpoint);
     void judgeChip(StageNote& note, int result);
-    void record(int result, Kind kind, bool slam = false);
-    void applyResult(int result, Kind kind, bool slam);
+    StageScoreSection& scoreSection(double objectMs);
+    void record(int result, Kind kind, double objectMs, bool slam = false);
+    void applyResult(int result, Kind kind, double objectMs, bool slam);
     void setFeedback(int button, int result);
     void publishHold(int button, const Button& state, const StageNote* hold);
     KnobAudio tabControl(int side, const CursorState& knob, const StageLaser* laser, double time) const;
@@ -230,8 +245,9 @@ private:
     std::array<Button, 6> buttons_;
     std::array<Knob, 2> knobs_;
     std::vector<Checkpoint> checks_;
-    struct PendingResult { Checkpoint* waiting; int result; Kind kind; bool slam; };
+    struct PendingResult { Checkpoint* waiting; int result; Kind kind; bool slam; double objectMs; };
     std::deque<PendingResult> pendingResults_;
+    std::vector<StageScoreSection> scoreSections_;
     std::array<std::array<int, 11>, 3> results_{};
     std::array<int, 6> feedback_{};
     std::array<unsigned, 6> feedbackSequence_{};

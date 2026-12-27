@@ -156,6 +156,8 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
+struct MegamixBlock;
+
 class Audio {
 public:
     using Dsp = void (*)(void*, float*, int, int64_t);
@@ -164,8 +166,11 @@ public:
     bool prepareMusic(std::string_view path, bool loop = false, float gain = 1);
     bool prepareMusicData(std::string_view path, std::shared_ptr<const std::string> bytes,
                           bool loop = false, float gain = 1);
+    bool prepareMegamix(std::shared_ptr<const MegamixBlock> intro, double durationMs);
+    bool queueMegamix(std::shared_ptr<const MegamixBlock> next, double durationMs);
+    void lockMusic(bool lock);
     void startMusic();
-    bool playMusic(std::string_view path, bool loop = false, float gain = 1);
+    bool playMusic(std::string_view path, bool loop = false, float gain = 1, uint64_t loopStartFrame = 0);
     void pauseMusic();
     void stopMusic();
     double positionMs() const;
@@ -212,6 +217,8 @@ struct GameInput {
     int controllerKey = 0;
 };
 
+struct MegamixSet;
+struct MegamixResult;
 struct Selection {
     std::string folder, chart, jacket, title, artist, difficulty, label, charter, illustrator;
     int id = 0, level = 0, bpmMin = 0, bpmMax = 0, background = 0;
@@ -219,7 +226,8 @@ struct Selection {
     bool externalChart = false, externalMusic = false, externalPreview = false;
     std::string preview = "preview.wav";
     int maxExscore = 0;
-    std::string chartKey; // Stable difficulty key for scores and authored stage routes.
+    std::string chartKey{}; // Stable difficulty key for scores and authored stage routes.
+    std::shared_ptr<const MegamixSet> megamix{};
     std::string asset(std::string_view file) const { return "music/" + folder + "/" + std::string(file); }
     std::string presentation(std::string_view file) const {
         return "songs/" + std::to_string(id == 1580 ? 666 : id) + "/" + std::string(file);
@@ -236,7 +244,8 @@ struct PlayerCard {
     int skillTitle = 0;
     int skillFrame = 0;
 };
-void drawProfileCard(Render&, Rect bounds, const PlayerCard&);
+void drawProfileCard(Render&, Rect bounds, const PlayerCard&, bool cpu = false);
+void drawForceWidget(Render&, Rect bounds, int force);
 
 inline constexpr int DefaultNemsysSkin = 47, NemsysSkinCount = 60;
 struct NemsysSkin { std::string image, io; };
@@ -253,6 +262,7 @@ struct PlayOptions {
     double practiceUntil = 0;
     bool mirror = false, excessive = false, ultra = false, ars = false, exScore = false;
     bool autoRetry = false, sCritical = false, constantSpeed = false, autoPlay = false;
+    bool megamixButtons = true;
     int crew = 0;
     int cueStyle = 1;
     int brightness = 100, timingPosition = 0, leftColor = 0, rightColor = 1;
@@ -294,5 +304,6 @@ struct Result {
     std::array<std::array<int, 3>, 3> objectCounts{};
     std::array<int, 5> timingCounts{};
     bool retry = false, cancelled = false, autoPlay = false;
+    std::shared_ptr<const MegamixResult> megamix{};
 };
 }

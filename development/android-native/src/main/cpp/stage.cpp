@@ -1,10 +1,10 @@
 #include "stage.h"
 #include "stage_vox.h"
 #include "stage_automation.h"
+#include "stage_megamix.h"
 #include "s3v_audio.h"
 #include "stage_scene.h"
 #include "cabinet_crew_catalog.h"
-#include "stage_chart.h"
 
 #include <SDL3/SDL.h>
 #include <algorithm>
@@ -30,8 +30,12 @@ constexpr std::array<Rect, 6> touchKeys{{
     {12, touchFxY, 528, 184}, {540, touchFxY, 528, 184}
 }};
 constexpr auto touchNoteFace = "stage/touch/note.png";
-constexpr std::array<std::array<std::string_view, 3>, 10> commonStageMovies{{
-    {"stage_ready", "ready", "matching_out"}, {"hud", "hud_main", "hud_loop"},
+constexpr double megamixTurnDisplayMs = 2500;
+// 180485e70 enters world step 1 only after lot_turn/out_end. 180484200
+// then waits on its own clock and the audio channel.
+constexpr double megamixSyncMs = 1500;
+constexpr std::array<std::array<std::string_view, 3>, 9> commonStageMovies{{
+    {"hud", "hud_main", "hud_loop"},
     {"hud_chain", "chain", "0"}, {"button_hit", "ef_btn_all", "btn_near"},
     {"beam", "beam_01", "beam_critical"}, {"beam", "beam_02", "beam_critical"},
     {"beam", "beam_03", "beam_critical"}, {"beam", "beam_04", "beam_critical"},
@@ -498,11 +502,30 @@ struct Stage::SongData {
     nlohmann::json chart;
     std::shared_ptr<const std::string> music;
     std::vector<int16_t> dryPcm;
+    std::unique_ptr<MegamixSource> mix;
     std::shared_ptr<const StageScene::Source> scene;
+
+    std::unique_ptr<StageChart> makeChart(const PlayOptions& options) const {
+        return std::make_unique<StageChart>(chart, options.mirror, options.excessive, options.ars, options.autoPlay,
+                                            options.permissiveRate, options.randomMode, options.randomSeed, options.ultra);
+    }
 };
+
+Stage::Preparation Stage::prepareTrack(const Selection& selection, PlayOptions options, std::shared_ptr<const SongData> song) {
+    if (!song) song = prepareSong(selection);
+    auto chart = song->makeChart(options);
+    return {std::move(song), options, std::move(chart)};
+}
 
 std::shared_ptr<const Stage::SongData> Stage::prepareSong(const Selection& selection) {
     auto song = std::make_shared<SongData>();
+    if (selection.megamix) {
+        const auto& set = *selection.megamix;
+        song->mix = std::make_unique<MegamixSource>(set);
+        song->chart = song->mix->charts.prepare(set, song->mix->timeline);
+        song->scene = StageScene::load(selection);
+        return song;
+    }
     if (selection.id == AutomationParadise2019) {
         std::string wave;
         prepareAutomationParadise(selection, song->chart, wave, song->dryPcm, SDL_rand_bits());
@@ -526,10 +549,16 @@ std::shared_ptr<const Stage::SongData> Stage::prepareSong(const Selection& selec
     return song;
 }
 
-void Stage::queueGraphics(Render& render, const Selection&) {
+void Stage::queueGraphics(Render& render, const Selection& selection) {
     const std::array<std::string_view, 9> folders{"hud", "hud_chain", "button_hit", "beam",
         "stage_buttons", "game_nemsys", "laser_effect", "laser_notice", "stage_ready"};
     render.queueAfpData(folders);
+    if (selection.megamix) {
+        constexpr std::array<std::string_view, 3> extra{"megamix/hud", "megamix/pad", "megamix/result"};
+        render.queueAfpData(extra);
+        for (const auto& pick : selection.megamix->picks)
+            render.queueImage(pick.selection.asset(pick.selection.jacket), true);
+    }
     render.queueImage(touchNoteFace, true);
     render.queueImage(touchFxFace, true);
     for (const auto path : commonStageImages) render.queueImage(path, true);
@@ -540,6 +569,7 @@ void Stage::queueGraphics(Render& render, const Selection&) {
 }
 
 void Stage::queuePreparedImages(Render& render, const SongData& song) {
+    render.queueStageAfp("stage_ready", "ready", song.mix ? "megamix_out" : "matching_out");
     for (const auto& [folder, name, clip] : commonStageMovies) render.queueStageAfp(folder, name, clip);
     for (const auto& [folder, name, clip] : commonStageEffects) render.queueStageAfp(folder, name, clip);
     StageScene::queueSourceImages(render, *song.scene);
@@ -551,8 +581,9 @@ struct Stage::Impl {
     Audio& audio;
     Selection selection;
     PlayOptions options;
-    StageChart chart;
+    std::unique_ptr<StageChart> playChart;
     std::shared_ptr<const SongData> song;
+    std::optional<MegamixStage> megamix;
     std::string jacket, title;
     PlayerCard player;
     int previousBest = 0;
@@ -591,12 +622,12 @@ struct Stage::Impl {
     std::array<float, 100> gaugeHistory{};
     size_t nextGauge = 0;
     Bindings hudBindings, gaugeBindings, chainBindings, milestoneBindings;
-    int displayedScore = -1, chainHitsSeen = 0, chainMilestone = 0;
+    int displayedScore = -1, chainHitsSeen = 0, chainMilestone = 0, chainTurn = 0;
     double chainVisibleUntil = 0;
     double chainMilestoneAt = -1;
     Phase phase = Phase::Ready;
     double clock = 0, phaseAt = -1, startedAt = 0, lastFrame = -1, postRollAt = -1;
-    double readyDuration = 0, endDuration = 0, frozen = 0;
+    double readyDuration = 0, turnAt = 0, endDuration = 0, frozen = 0;
     float roll = 0;
     ClearType outcome = ClearType::Crash;
     bool forcedCrash = false;
@@ -629,15 +660,51 @@ struct Stage::Impl {
     std::vector<LaserStrip> laserStrips;
 
     Impl(Render& graphics, Audio& sound, Selection track, PlayOptions settings, PlayerCard profileCard,
-         int best, std::shared_ptr<const SongData> data, bool defer)
+         int best, std::shared_ptr<const SongData> data, bool defer, std::unique_ptr<StageChart> prepared)
         : render(graphics), audio(sound), selection(std::move(track)), options(settings),
-          chart(data->chart, options.mirror, options.excessive, options.ars, options.autoPlay, options.permissiveRate,
-                options.randomMode, options.randomSeed, options.ultra),
+          playChart(prepared ? std::move(prepared) : data->makeChart(options)),
           song(std::move(data)),
           jacket(songFile(selection, selection.jacket)),
           title(selection.title + " / " + selection.artist),
           player(std::move(profileCard)), previousBest(best),
           deferTextures(defer), scene(render, selection, *song->scene, defer) {
+        if (selection.megamix) megamix.emplace(*selection.megamix, *song->mix, *playChart);
+        options.speed = std::clamp(options.speed, .5, 12.0);
+        options.sCritical |= options.autoPlay;
+        hitAt.fill(-1);
+        feedbackAt.fill(-1);
+        static constexpr std::string_view hidden[] = {
+            "shape_hud_main_shape32, untextured", "shape_hud_main_shape108, untextured",
+            "shape_hud_main_shape141, untextured", "shape_hud_main_shape159, untextured",
+            "shape_hud_main_shape162, untextured", "shape_hud_main_shape165, untextured",
+            "shape_hud_main_shape168, untextured", "shape_hud_main_shape171, untextured",
+            "shape_hud_main_shape174, untextured", "shape_hud_main_shape63, untextured",
+            "pt_option_win", "pt_result_icon_none", "pt_result_icon_puc", "blpass_base", "blpass_ef",
+            "gauge_effective_stagemain"
+        };
+        for (auto name : hidden) hudBindings.emplace(name, "");
+        const bool finalTrack = options.courseTracks ? options.trackNumber == options.courseTracks : options.trackNumber >= 3;
+        const auto trackArt = options.practiceUntil > 0 ? "06" : !options.courseTracks && options.trackNumber == 4 ? "05" : finalTrack ? "04"
+            : options.trackNumber == 3 ? "03" : options.trackNumber == 2 ? "02" : "01";
+        hudBindings["hud_track_06"] = "hud/hud_track_" + std::string(trackArt) + ".png";
+        hudBindings["jk_1580_5_ss"] = jacket;
+        gaugeBindings.emplace("shape_gauge_effective_stagemain_shape9, untextured", "");
+        gaugeBindings.emplace("shape_gauge_excessive_stagemain_shape9, untextured", "");
+        gaugeBindings.emplace("shape_gauge_permissive_stagemain_shape9, untextured", "");
+        gaugeBindings.emplace("shape_gauge_ultra_stagemain_shape9, untextured", "");
+        readyDuration = render.afpDuration("stage_ready", "ready", megamix ? "megamix_out" : "matching_out");
+        if (megamix) {
+            // 180417be2..417f22: the turn notice starts at READY frame 720.
+            turnAt = readyDuration;
+            readyDuration += megamixTurnDisplayMs + render.afpDuration("megamix/hud", "lot_turn", "out") + megamixSyncMs;
+        }
+        scene.queueInitial(playChart->cues);
+        configureArt();
+        prepareChartGraphics();
+        queueSceneGraphics();
+    }
+
+    void configureArt() {
         for (int side = 0; side < 2; ++side) {
             const int material = std::clamp(side == 0 ? options.leftColor : options.rightColor, 0, 3);
             const std::string stem = "stage/notes_AD_0" + std::to_string(material);
@@ -647,6 +714,16 @@ struct Stage::Impl {
             art.holdEffect = laserHoldEffects[material];
             art.slamEffects = laserSlamEffects[material];
         }
+        console = &prepareNemsys(options.nemsys);
+    }
+
+    // A MEGAMIX reorder keeps the completed prefix and its cue indices.
+    // Cache the new note bounds, slam neighbours and future scene sounds.
+    void prepareChartGraphics() {
+        auto& chart = *playChart;
+        noteTailMax.clear();
+        laserGeometry.clear();
+        sceneSounds.clear();
         noteTailMax.reserve(chart.notes.size());
         double furthestTail = 0;
         for (const auto& note : chart.notes) {
@@ -699,31 +776,6 @@ struct Stage::Impl {
             geometry.furthestTail = furthestTail = std::max(furthestTail, geometry.tailEnd);
             laserGeometry.push_back(geometry);
         }
-        options.speed = std::clamp(options.speed, .5, 12.0);
-        options.sCritical |= options.autoPlay;
-        hitAt.fill(-1);
-        feedbackAt.fill(-1);
-        static constexpr std::string_view hidden[] = {
-            "shape_hud_main_shape32, untextured", "shape_hud_main_shape108, untextured",
-            "shape_hud_main_shape141, untextured", "shape_hud_main_shape159, untextured",
-            "shape_hud_main_shape162, untextured", "shape_hud_main_shape165, untextured",
-            "shape_hud_main_shape168, untextured", "shape_hud_main_shape171, untextured",
-            "shape_hud_main_shape174, untextured", "shape_hud_main_shape63, untextured",
-            "pt_option_win", "pt_result_icon_none", "pt_result_icon_puc", "blpass_base", "blpass_ef",
-            "gauge_effective_stagemain"
-        };
-        for (auto name : hidden) hudBindings.emplace(name, "");
-        const bool finalTrack = options.courseTracks ? options.trackNumber == options.courseTracks : options.trackNumber >= 3;
-        const auto trackArt = options.practiceUntil > 0 ? "06" : !options.courseTracks && options.trackNumber == 4 ? "05" : finalTrack ? "04"
-            : options.trackNumber == 3 ? "03" : options.trackNumber == 2 ? "02" : "01";
-        hudBindings["hud_track_06"] = "hud/hud_track_" + std::string(trackArt) + ".png";
-        hudBindings["jk_1580_5_ss"] = jacket;
-        gaugeBindings.emplace("shape_gauge_effective_stagemain_shape9, untextured", "");
-        gaugeBindings.emplace("shape_gauge_excessive_stagemain_shape9, untextured", "");
-        gaugeBindings.emplace("shape_gauge_permissive_stagemain_shape9, untextured", "");
-        gaugeBindings.emplace("shape_gauge_ultra_stagemain_shape9, untextured", "");
-        readyDuration = render.afpDuration("stage_ready", "ready", "matching_out");
-        scene.queueInitial(chart.cues);
         for (const auto& cue : chart.cues) {
             const std::string_view name = cue.name;
             if (name == "ChromaticAbberationStrength" || name == "ChromaticAberrationStrength"
@@ -732,7 +784,6 @@ struct Stage::Impl {
             else if (name == "ColorConversionStrength")
                 render.prepareStageColorConversion();
         }
-        console = &prepareNemsys(options.nemsys);
         for (auto& cue : chart.cues) {
             if (cue.name != "SpecialN" || cue.parameters.size() < 2) continue;
             const auto& target = cue.parameters[0];
@@ -768,7 +819,6 @@ struct Stage::Impl {
             fxSampleGains[slot - firstFxSample] = std::pow(10.f, db / 20.f);
             if (usedSamples[slot - firstFxSample]) audio.prepareSample("stage/sound/" + std::to_string(slot) + ".wav", 1);
         }
-        queueSceneGraphics();
     }
 
     const NemsysView& prepareNemsys(int id) {
@@ -818,7 +868,7 @@ struct Stage::Impl {
     }
 
     void stopInputs(double time) {
-        if (phase == Phase::Playing && !options.autoPlay) chart.clearInputs(time);
+        if (phase == Phase::Playing && !options.autoPlay) playChart->clearInputs(time);
         buttons.fill(false);
         physicalButtons.fill(false);
         touchButtons.fill(std::nullopt);
@@ -829,6 +879,7 @@ struct Stage::Impl {
     }
 
     void setButton(int button, bool down, double time, double inputAt, double now) {
+        auto& chart = *playChart;
         if (buttons[button] == down) return;
         buttons[button] = down;
         if (phase != Phase::Playing || options.autoPlay) return;
@@ -854,6 +905,7 @@ struct Stage::Impl {
     }
 
     void syncJudgmentFeedback(double now) {
+        const auto& chart = *playChart;
         for (int i = 0; i < 6; ++i) {
             const auto sequence = chart.feedbackSequence(i);
             if (feedbackSeen[i] != sequence) {
@@ -867,7 +919,11 @@ struct Stage::Impl {
             } else if (hold.started >= 0) hold = {-1, now};
         }
         // 1804344c7 / 180433b60: only a hit refreshes the one-second CHAIN display.
-        const auto& stats = chart.stats();
+        if (megamix && chainTurn != megamix->turn()) {
+            chainTurn = megamix->turn();
+            chainHitsSeen = 0; // The hundred-hit effect threshold belongs to the whole match.
+        }
+        const auto& stats = megamix ? chart.scoreSections()[chainTurn].score : chart.stats();
         const int hits = stats.critical + stats.near;
         if (hits == chainHitsSeen) return;
         chainHitsSeen = hits;
@@ -891,10 +947,18 @@ struct Stage::Impl {
     }
 
     void finish(double now, bool challengeFailed = false) {
+        const auto& chart = *playChart;
         frozen = chartTime(now);
         audio.pauseMusic();
         phase = Phase::Ending;
         phaseAt = now;
+        if (megamix) {
+            // 1804847ea, 18048496e. Offline battle finish does not branch
+            // into a clear or crash sequence for the individual chart.
+            endDuration = 7000;
+            audio.sfx("stage_end/se_07_comp005_comp.wav");
+            return;
+        }
         outcome = chart.clearType(options.sCritical, forcedCrash || challengeFailed);
         const auto index = static_cast<size_t>(outcome);
         endDuration = std::max(render.afpDuration("stage_end", endingAnimations[index], "0"), endSoundMs[index]);
@@ -907,10 +971,16 @@ struct Stage::Impl {
     }
 
     void makeResult(double now) {
+        const auto& chart = *playChart;
         const auto& stats = chart.stats();
         Result report;
         report.autoPlay = options.autoPlay;
         report.outcome = outcomes[static_cast<size_t>(outcome)];
+        if (megamix) {
+            report.megamix = std::make_shared<const MegamixResult>(megamix->result());
+            const auto& stars = report.megamix->stars;
+            report.outcome = stars[0] > stars[1] ? "win" : stars[0] < stars[1] ? "lose" : "draw";
+        }
         report.score = chart.score();
         report.grade = grade(report.score);
         report.exScore = chart.exScore();
@@ -1010,8 +1080,13 @@ struct Stage::Impl {
         constexpr int hud = 41, hudTrack = 39, ending = 37, ready = 35;
         constexpr std::array gameplay{playfield, brightness, judgeLine, hitEffects, cursor,
                                        console, controls, combo, comboMilestone, hud, hudTrack, ending, ready};
-        std::array<int, 80> order;
-        auto end = std::ranges::copy(gameplay, order.begin()).out;
+        std::array<int, 83> order;
+        auto end = std::ranges::copy(gameplay, order.data()).out;
+        if (megamix) {
+            *end++ = 59;
+            *end++ = 58;
+            *end++ = 57;
+        }
         end = std::ranges::copy(scene.drawPriorities(), end).out;
         const auto passes = scene.postPasses();
         using Output = StagePostPass::Output;
@@ -1055,6 +1130,9 @@ struct Stage::Impl {
                 if (!rangesCaptured) {
                     scene.drawAtPriorities(time, center, projection.pitch, autoTilt, angle, priority, priority + 1);
                     switch (priority) {
+                    case 59: case 58: case 57:
+                        if (megamix) megamix->drawBack(render, clock, priority, player);
+                        break;
                     case playfield: drawPlayfield(now, time, projection); break;
                     case brightness:
                         if (options.brightness < 100)
@@ -1076,14 +1154,33 @@ struct Stage::Impl {
                     case hud: drawHud(now); break;
                     case hudTrack: drawHudTrack(); break;
                     case ending:
-                        if (endDuration > 0)
+                        if (endDuration > 0 && megamix) {
+                            const double at = std::max(0.0, now - phaseAt);
+                            const double entry = render.afpDuration("megamix/hud", "finish", "in");
+                            render.afp("megamix/hud", "finish", at < entry ? "in" : "loop",
+                                       at < entry ? at : at-entry, at >= entry);
+                        } else if (endDuration > 0)
                             render.afp("stage_end", endingAnimations[static_cast<size_t>(outcome)], "0",
                                        std::max(0.0, now - phaseAt));
                         break;
-                    case ready:
-                        if (phase == Phase::Ready)
-                            render.afp("stage_ready", "ready", "matching_out", phaseAt < 0 ? 0 : std::max(0.0, now - phaseAt));
+                    case ready: {
+                        if (phase != Phase::Ready) break;
+                        const double age = phaseAt < 0 ? 0 : std::max(0., now - phaseAt);
+                        if (!megamix || age < turnAt) {
+                            render.afp("stage_ready", "ready", megamix ? "megamix_out" : "matching_out", age);
+                            break;
+                        }
+                        if (age >= readyDuration - megamixSyncMs) break;
+                        const double turnAge = age - turnAt;
+                        const bool closing = turnAge > megamixTurnDisplayMs;
+                        const auto intro = render.afpDuration("megamix/hud", "lot_turn", "in");
+                        const auto text = selection.megamix->playerFirst ? "megamix/hud/text_your_senkou.png"
+                                                                        : "megamix/hud/text_your_koukou.png";
+                        render.afp("megamix/hud", "lot_turn", closing ? "out" : turnAge < intro ? "in" : "in_end",
+                                   closing ? turnAge - megamixTurnDisplayMs : turnAge, false, {0,0,Width,Height},
+                                   {{"text", text}});
                         break;
+                    }
                     }
                 }
                 const int output = *entry;
@@ -1120,6 +1217,7 @@ struct Stage::Impl {
     }
 
     void queueSceneGraphics() {
+        const auto& chart = *playChart;
         const auto image = [&](std::string_view path) {
             if (deferTextures) render.queueImage(path, true);
             else render.imageSize(path);
@@ -1130,6 +1228,8 @@ struct Stage::Impl {
         };
         // Late encounter hits and releases use the same stage residency as the initial effects.
         scene.queueGraphics(chart.cues);
+        if (megamix) megamix->prepare(render, deferTextures);
+        movie("stage_ready", "ready", megamix ? "megamix_out" : "matching_out");
         for (const auto& [folder, name, clip] : commonStageMovies) movie(folder, name, clip);
         movie("hud", "hud_time", "music_start");
         movie("hud", "small_1_stagemain", "0");
@@ -1211,6 +1311,7 @@ struct Stage::Impl {
     }
 
     void drawLane(const Projection& projection, double drawTime, double now, PlayfieldLayer layer) {
+        const auto& chart = *playChart;
         if (layer == PlayfieldLayer::Lasers) {
             const Color tint{1, 1, 1, options.valkyrieEffect ? .75f : .95f};
             for (const auto& strip : laserStrips)
@@ -1402,6 +1503,7 @@ struct Stage::Impl {
     }
 
     void drawConsole(double now, const Projection& projection, double drawTime, ConsoleLayer layer) {
+        const auto& chart = *playChart;
         const auto c = projection.cosine, s = projection.sine;
         constexpr Rect controls{-60, consoleY + 150, 1200, 600};
         std::array<double, 2> noticeElapsed{-1, -1};
@@ -1606,6 +1708,11 @@ struct Stage::Impl {
     }
 
     void drawHud(double now) {
+        const auto& chart = *playChart;
+        if (megamix) {
+            megamix->drawHud(render, clock, startedAt < 0 ? 0 : now - startedAt, chart.bpmAt(clock), options, player);
+            return;
+        }
         if (startHeld) hudBindings.erase("pt_sousa");
         else hudBindings["pt_sousa"] = "";
         const auto& stats = chart.stats();
@@ -1652,6 +1759,8 @@ struct Stage::Impl {
     }
 
     void drawHudTrack() {
+        const auto& chart = *playChart;
+        if (megamix) return;
         const auto& stats = chart.stats();
         const double gauge = std::clamp(stats.gauge, 0., 1.);
         const int gaugeFrame = static_cast<int>(std::lround(gauge * 500));
@@ -1805,16 +1914,19 @@ void LanePreview::draw(Render& render, double now, const PlayOptions& options,
 }
 
 Stage::Stage(Render& render, Audio& audio, Selection selection, PlayOptions options, PlayerCard player,
-             int previousBest, std::shared_ptr<const SongData> song, bool deferTextures)
+             int previousBest, std::shared_ptr<const SongData> song, bool deferTextures,
+             std::unique_ptr<StageChart> chart)
     : impl_(std::make_unique<Impl>(render, audio, std::move(selection), options, std::move(player),
-                                  previousBest, std::move(song), deferTextures)) {
+                                  previousBest, std::move(song), deferTextures, std::move(chart))) {
     if (!deferTextures) prepareAudio();
 }
 
 void Stage::prepareAudio() {
     auto& s = *impl_;
-    if (!s.audio.prepareMusicData(s.selection.asset(s.selection.music), s.song->music))
-        throw std::runtime_error("Unable to prepare stage music");
+    const bool ready = s.song->mix
+        ? s.audio.prepareMegamix(s.song->mix->intro, s.song->mix->timeline.durationMs)
+        : s.audio.prepareMusicData(s.selection.asset(s.selection.music), s.song->music);
+    if (!ready) throw std::runtime_error("Unable to prepare stage music");
     s.audio.setDsp([](void* context, float* samples, int frames, int64_t first) {
         static_cast<Stage*>(context)->processAudio(samples, frames, first);
     }, this);
@@ -1828,16 +1940,41 @@ Stage::~Stage() {
     impl_->audio.stopMusic();
 }
 
-bool Stage::prepareGraphics() {
+bool Stage::applyPreparedOptions(PlayOptions options, std::unique_ptr<StageChart> chart) {
+    auto& s = *impl_;
+    const auto& old = s.options;
+    // Only the options passed to SongData::makeChart require new judgments.
+    if (!chart && (old.mirror != options.mirror || old.excessive != options.excessive ||
+        old.ars != options.ars || old.autoPlay != options.autoPlay || old.permissiveRate != options.permissiveRate ||
+        old.randomMode != options.randomMode || old.randomSeed != options.randomSeed || old.ultra != options.ultra))
+        return false;
+    const bool artChanged = old.leftColor != options.leftColor || old.rightColor != options.rightColor ||
+        old.nemsys != options.nemsys || old.valkyrieEffect != options.valkyrieEffect ||
+        old.excessive != options.excessive || old.ultra != options.ultra || old.ars != options.ars;
+    const bool geometryChanged = chart || old.constantSpeed != options.constantSpeed ||
+        old.nemsys != options.nemsys || old.valkyrieEffect != options.valkyrieEffect;
+    options.speed = std::clamp(options.speed, .5, 12.);
+    options.sCritical |= options.autoPlay;
+    s.options = options;
+    if (chart) s.playChart = std::move(chart);
+    if (artChanged) s.configureArt();
+    if (geometryChanged) s.prepareChartGraphics();
+    if (artChanged) s.queueSceneGraphics();
+    return true;
+}
+
+bool Stage::prepareGraphics(bool takeMusic) {
     const bool sceneReady = impl_->scene.prepareGraphics();
     if (!sceneReady || !impl_->render.stageImagesReady())
         return false;
-    if (!impl_->musicPrepared) prepareAudio();
+    if (takeMusic && !impl_->musicPrepared) prepareAudio();
     return true;
 }
 
 void Stage::processAudio(float* samples, int frames, int64_t firstFrame) {
-    impl_->chart.processAudio(samples, frames, firstFrame, impl_->song->dryPcm);
+    auto& s = *impl_;
+    if (s.megamix) s.megamix->processAudio(*s.playChart, samples, frames, firstFrame);
+    else s.playChart->processAudio(samples, frames, firstFrame, s.song->dryPcm);
 }
 
 void Stage::releaseGraphics() {
@@ -1845,13 +1982,14 @@ void Stage::releaseGraphics() {
 }
 
 void Stage::restoreGraphics() {
-    if (impl_->options.valkyrieEffect && !impl_->chart.lasers.empty()) impl_->render.prepareLaserGlow();
+    if (impl_->options.valkyrieEffect && !impl_->playChart->lasers.empty()) impl_->render.prepareLaserGlow();
     impl_->scene.restoreGraphics();
     impl_->queueSceneGraphics();
 }
 
 void Stage::update(double nowMs) {
     auto& s = *impl_;
+    auto& chart = *s.playChart;
     if (s.phase == Impl::Phase::Complete) return;
     if (s.phaseAt < 0) {
         s.startedAt = s.phaseAt = nowMs;
@@ -1859,7 +1997,7 @@ void Stage::update(double nowMs) {
     }
     // Original login capture: matching_ready2 -> +1.1516 s main_ready.
     // Keep the complete sample; its tail continues over the first music bars.
-    if (s.phase == Impl::Phase::Ready && !s.readySound && nowMs - s.phaseAt >= 1150) {
+    if (s.phase == Impl::Phase::Ready && !s.readySound && (s.megamix || nowMs - s.phaseAt >= 1150)) {
         s.readySound = true;
         s.audio.sfx("stage_ready/ready.wav");
     }
@@ -1876,9 +2014,13 @@ void Stage::update(double nowMs) {
         s.clock = s.chartTime(nowMs);
         s.frozen = s.clock;
         const auto judgment = s.options.autoPlay ? s.clock : stageJudgeTime(s.clock,s.options.judgmentOffset);
-        s.chart.advance(judgment - (s.options.autoPlay ? 0 : 12));
+        chart.advance(judgment - (s.options.autoPlay ? 0 : 12));
+        if (s.megamix) {
+            if (s.megamix->update(chart, s.clock, s.audio, s.options)) s.prepareChartGraphics();
+            s.options.sCritical = s.megamix->exceed();
+        }
         if (s.options.autoPlay) {
-            const auto& feedback = s.chart.autoplayFeedback();
+            const auto& feedback = chart.autoplayFeedback();
             for (const auto* note : feedback.samples) s.queueButtonSound(note->sample, note->start);
             for (const auto* slam : feedback.slams) s.hitSlam(*slam, s.clock, nowMs);
         }
@@ -1894,10 +2036,10 @@ void Stage::update(double nowMs) {
             const auto& sound = s.sceneSounds[s.nextSceneSound++];
             s.audio.sfx(sound.path, sound.gain, 1);
         }
-        while (s.nextGauge < s.gaugeHistory.size() && s.clock >= s.chart.endMs * s.nextGauge / 99.0) {
-            s.gaugeHistory[s.nextGauge++] = s.chart.stats().gauge;
+        while (s.nextGauge < s.gaugeHistory.size() && s.clock >= chart.endMs * s.nextGauge / 99.0) {
+            s.gaugeHistory[s.nextGauge++] = chart.stats().gauge;
         }
-        const auto& stats = s.chart.stats();
+        const auto& stats = chart.stats();
         bool challengeFailed = false;
         if (s.options.practiceUntil > 0 && s.options.challenge != 0) {
             // PREMIUM TIME crashes as soon as its target is unreachable.
@@ -1908,8 +2050,9 @@ void Stage::update(double nowMs) {
             else if (s.options.challenge == 2) challengeFailed = stats.errors != 0 || stats.near != 0;
             else if (s.options.challenge == 3) challengeFailed = stats.errors != 0;
         }
-        if (s.chart.failedRate() || challengeFailed || judgment >= s.chart.endMs + 180) {
-            s.chart.advance(judgment);
+        if (s.megamix ? judgment >= chart.endMs + 180 && s.megamix->readyToFinish(s.clock)
+                      : chart.failedRate() || challengeFailed || judgment >= chart.endMs + 180) {
+            chart.advance(judgment);
             s.finish(nowMs, challengeFailed);
         }
     }
@@ -1929,23 +2072,24 @@ void Stage::update(double nowMs) {
         if (nowMs - s.phaseAt >= s.endDuration) s.makeResult(nowMs);
     }
     const double drawTime = stageDrawTime(s.clock,s.options.displayOffset);
-    const auto& gauge = s.chart.stats();
-    s.scene.setGauge(drawTime, !gauge.excessive && s.options.permissiveRate < 0 && gauge.gauge >= .7);
-    while (s.nextCue < s.chart.cues.size() && s.chart.cues[s.nextCue].time <= drawTime) {
-        s.applyCue(s.chart.cues[s.nextCue++]);
+    const auto& gauge = chart.stats();
+    s.scene.setGauge(drawTime, s.megamix ? s.megamix->gearActive() :
+        !gauge.excessive && s.options.permissiveRate < 0 && gauge.gauge >= .7);
+    while (s.nextCue < chart.cues.size() && chart.cues[s.nextCue].time <= drawTime) {
+        s.applyCue(chart.cues[s.nextCue++]);
     }
-    s.scene.update(drawTime, nowMs, s.phase == Impl::Phase::Ready ? 0 : s.chart.bpmAt(s.clock));
+    s.scene.update(drawTime, nowMs, s.phase == Impl::Phase::Ready ? 0 : chart.bpmAt(s.clock));
     s.syncJudgmentFeedback(nowMs);
     for (int side = 0; side < 2; ++side) {
         auto& fx = s.laserFx[side];
-        if (s.chart.tracking(side)) {
+        if (chart.tracking(side)) {
             if (fx.heldAt < 0) fx.heldAt = nowMs;
         } else fx.heldAt = -1;
     }
     const float delta = s.lastFrame < 0 ? 0.f : static_cast<float>(std::floor(nowMs) - std::floor(s.lastFrame));
     // AngleUpdater 18044c335–18044c454. One accumulator unit is ten degrees.
     constexpr float neutral = 1.f / 127;
-    const auto [target, speed] = s.chart.tiltTarget(drawTime);
+    const auto [target, speed] = chart.tiltTarget(drawTime);
     if (std::abs(target) >= neutral) {
         const float step = delta * .00375f * speed;
         s.roll += std::clamp(target - s.roll, -step, step);
@@ -1956,8 +2100,16 @@ void Stage::update(double nowMs) {
     s.lastFrame = nowMs;
 }
 
+bool Stage::landscape() const {
+    return impl_->phase == Impl::Phase::Playing && impl_->megamix && impl_->megamix->landscape();
+}
+
 void Stage::draw(double now) {
     auto& s = *impl_;
+    if (landscape()) {
+        s.megamix->drawPad(s.render, s.clock, s.options);
+        return;
+    }
     const double drawTime = stageDrawTime(s.clock,s.options.displayOffset);
     const auto pitch = s.pitch.at(drawTime), radius = s.radius.at(drawTime);
     constexpr float radians = std::numbers::pi_v<float> / 180;
@@ -1991,6 +2143,16 @@ void Stage::input(const GameInput& event, InputClock clock) {
     const double inputAt = std::min(now, event.time);
     const double musicTime = clock.musicMs + (now - clock.applicationMs);
     const double time = stageJudgeTime(clock.musicMs + (inputAt - clock.applicationMs), s.options.judgmentOffset);
+    if (s.megamix && s.phase == Impl::Phase::Playing) {
+        const bool touch = event.type == Type::TouchDown || event.type == Type::TouchMove ||
+                           event.type == Type::TouchUp || event.type == Type::TouchCancel;
+        if (touch && !s.render.displayReady(landscape())) return;
+        const bool wasOpen = s.megamix->landscape();
+        if (s.megamix->input(event, musicTime, s.audio, s.options)) {
+            if (!wasOpen && s.megamix->landscape()) s.stopInputs(time);
+            return;
+        }
+    }
     if (event.type == GameInput::Type::Back || (event.type == GameInput::Type::KeyUp && event.button == Back)) {
         s.audio.pauseMusic();
         s.result = Result{};
@@ -2003,7 +2165,7 @@ void Stage::input(const GameInput& event, InputClock clock) {
         return;
     }
     const auto turn = [&](int side, float delta) {
-        if (const auto* slam = s.chart.rotate(side, delta, time, event.type != Type::TouchMove))
+        if (const auto* slam = s.playChart->rotate(side, delta, time, event.type != Type::TouchMove))
             s.hitSlam(*slam, musicTime, now);
     };
     if (event.type == GameInput::Type::Rotary || event.type == GameInput::Type::Scroll) {
@@ -2093,7 +2255,7 @@ void Stage::input(const GameInput& event, InputClock clock) {
         // as soon as the chord is down. 1804c31ba consumes it and zeros the gauges.
         s.shortcutAt = inputAt;
         s.forcedCrash = true;
-        s.chart.forceCrash();
+        s.playChart->forceCrash();
         s.finish(now);
     } else if (!chord && s.shortcutAt >= 0) {
         if (inputAt - s.shortcutAt > PremiumRetryHoldMs) s.quickRetry();

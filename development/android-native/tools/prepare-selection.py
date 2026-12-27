@@ -30,8 +30,28 @@ def main():
     parser.add_argument('service', type=Path, nargs='?', help='Recording server data/nbl.ts')
     parser.add_argument('output', type=Path)
     args = parser.parse_args()
-    beginner = {int(n) for row in re.findall(r"BEGINNER_MUSIC_FOLDER\\t([\d,]+)", args.service.read_text(encoding='utf-8'))
-                for n in row.split(',')} if args.service else set()
+    service = args.service.read_text(encoding='utf-8') if args.service else ''
+    beginner = {int(n) for row in re.findall(r"BEGINNER_MUSIC_FOLDER\\t([\d,]+)", service)
+                for n in row.split(',')}
+    # NABLA 0x1801348d0 reads extend type 18, param_num_1 == 0. The fourth
+    # number is the play target. Each string token is music_id * 100 + chart bits.
+    blaster = {}
+    source = re.sub(r'//[^\n]*', '', service)
+    table = source.partition('export const BLASTER_GATE7')[2].partition('export const ')[0]
+    if table:
+        groups = json.loads(re.sub(r',\s*]', ']', table.split('=', 1)[1].strip().rstrip(';')))
+        events = source.partition('export const EXTENDS7')[2].partition('export const ')[0]
+        for event in re.findall(r'\{([^{}]*\btype\s*:\s*18\b[^{}]*)\}', events):
+            params = re.split(r'\bparams\s*:\s*\[', event, maxsplit=1)[1].split(',', 5)
+            if int(params[0]) != 0:
+                continue
+            limit = int(params[3])
+            if limit <= 0:
+                raise ValueError('BLASTER GATE play target must be positive')
+            for index in re.findall(r'BLASTER_GATE7\[(\d+)\]', params[5]):
+                for token in groups[int(index)]:
+                    ident, mask = divmod(token, 100)
+                    blaster[ident] = mask, limit
     database = ElementTree.fromstring((args.game/'others/music_db.xml').read_bytes().decode('cp932'))
     rows = {}
     kana = ('あいうえおぁぃぅぇぉ', 'かきくけこがぎぐげご', 'さしすせそざじずぜぞ',
@@ -49,6 +69,12 @@ def main():
         rows[str(ident)] = dict(title_key=keys[0], artist_key=keys[1], kana=group,
             date=int(info.findtext('distribution_date')), genre=int(info.findtext('genre')),
             contests=[int(tag.attrib['id']) for tag in music.findall('tag')], beginner=ident in beginner)
+        if ident in blaster:
+            mask, limit = blaster[ident]
+            available = sum(1 << i for i, name in enumerate(('novice', 'advanced', 'exhaust', 'infinite', 'maximum'))
+                            if int(music.findtext(f'difficulty/{name}/difnum', '0')) > 0)
+            if mask & available:
+                rows[str(ident)].update(blaster_mask=mask & available, blaster_limit=limit)
     with (args.game.parent / 'modules/soundvoltex.dll').open('rb') as dll:
         titles = []
         for offset, size in FLOOR_TITLE_RANGES:
@@ -57,7 +83,8 @@ def main():
     rows['floor_contests'] = titles
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(rows, ensure_ascii=False, separators=(',', ':')), encoding='utf-8')
-    print(f'{len(rows)-1} songs; {sum(r["beginner"] for key, r in rows.items() if key != "floor_contests")} beginner songs from recording service')
+    print(f'{len(rows)-1} songs; {sum(r["beginner"] for key, r in rows.items() if key != "floor_contests")} beginner songs; '
+          f'{sum("blaster_mask" in r for r in rows.values())} BLASTER GATE songs')
 
 
 if __name__ == '__main__':

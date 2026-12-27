@@ -50,6 +50,21 @@ sdkmanager.bat --sdk_root="$env:ANDROID_HOME" 'platform-tools' 'platforms;androi
 
 需要在手机上追加歌曲或领航员时，请使用对应 APK 制作增量包。[增量包制作与安装](INCREMENTAL.md)
 
+### BLASTER GATE 曲目数据
+
+构建工具会在 `contents` 的同级目录下查找 `asphyxia/plugins/sdvx@asphyxia/data/nbl.ts`。如果本地服务数据另存，可在 `Build-FromHDD.ps1` 命令后加 `-ServiceData 'E:\path\to\nbl.ts'`。没有七代 BLASTER GATE 事件数据时，BLASTER START 仍可游玩四首普通曲目，选曲页不显示空的挑战文件夹。
+
+挑战目标取自事件登记的谱面与实际安装内容。通关后取得当前及下位目标谱面。BLASTER PASS 有效时，有评级的手动游玩也可取得对应目标。累计次数按曲目共用，达到事件规定次数时取得该曲剩余目标。AUTO 预览不计入进度。
+
+### MEGAMIX BATTLE 素材
+
+混音对战使用同一套曲目和增量包。先由曲目工具生成 `songs/library.json`，再由 `tools/prepare-graphics.py` 调用以下两个导出工具。
+
+- `prepare-megamix-audio.py` 读取 `data/sound/automa/waves/wave_info_megamix_20260915.xml`。输出 `songs/megamix/segments.json` 与原盘 99004 过门音源 `songs/megamix/loops.s3v`。分段表覆盖扩展曲库，实际可选范围取决于已经安装的谱面、歌曲和封面。
+- `prepare-megamix-ui.py` 接受 `data/graphics/ver07` 和项目的 `src/main/assets`，导出匹配方式、房号键盘、等待与抽签、选曲、手元、对战、结算、85 号背景和 NEXT AREA 共用封面。共用的 `prepare-cabinet-afp.py` 负责从 READY 导出 `megamix_out`。Gradle 合并资源时会保留 `music/megamix`。匹配、操作和回合音由图形准备入口的音频步骤导出。
+
+Android 端在双方曲单确认、开始 NEXT AREA 时准备本局片段、判定数据和舞台图形。资源就绪后进入 READY，再显示先后攻提示。播放当前回合时，后台准备下一轮可选的过门和正文。每次过门共 32 拍，前 16 拍保持原速，后 16 拍过渡到下一段的折算速度。变速、尾音均衡和压缩使用现有 BASS_FX，音色和瞬态可能与街机不同。无需 Windows 试验场或额外音频插件。
+
 ## 4. 单独运行双级 FX 音频回归测试
 
 在仓库根目录运行。需要主机用 C++20 编译器和 nlohmann/json 头文件；用 MSVC 时请打开 Visual Studio 开发者终端。

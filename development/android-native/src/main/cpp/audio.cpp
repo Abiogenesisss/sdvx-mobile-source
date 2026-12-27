@@ -1,4 +1,5 @@
 #include "app.h"
+#include "megamix_audio.h"
 #include "s3v_audio.h"
 
 #include <SDL3/SDL.h>
@@ -8,6 +9,7 @@
 #include <stdexcept>
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <thread>
 
 namespace sdvx {
@@ -28,6 +30,8 @@ struct Audio::Impl {
     };
     std::optional<PreviewLoad> previewLoad;
     std::shared_ptr<const std::string> musicData;
+    std::array<std::shared_ptr<const MegamixBlock>, 2> mixBlocks;
+    int64_t mixFrame = 0;
     std::vector<HCHANNEL> narration;
     HDSP dsp = 0;
     HSTREAM outputMix = 0;
@@ -62,6 +66,31 @@ struct Audio::Impl {
         return offset < BASS_ChannelGetLength(channel, BASS_POS_BYTE)
             && BASS_ChannelSetPosition(channel, offset, BASS_POS_BYTE)
             && BASS_ChannelPlay(channel, false) ? channel : 0;
+    }
+
+    static DWORD CALLBACK readMix(HSTREAM, void* buffer, DWORD length, void* user) {
+        auto& self = *static_cast<Impl*>(user);
+        constexpr DWORD frameBytes = 2 * sizeof(float);
+        DWORD written = 0;
+        // The owner publishes under the channel lock. Do not take or release
+        // a reference in this callback, even when a request crosses a turn.
+        for (const auto& block : self.mixBlocks) {
+            if (!block || self.mixFrame < block->firstFrame) break;
+            if (self.mixFrame >= block->endFrame()) {
+                if (block->final) return written | BASS_STREAMPROC_END;
+                continue;
+            }
+            const auto frames = std::min<int64_t>((length - written) / frameBytes,
+                                                  block->endFrame() - self.mixFrame);
+            const DWORD bytes = DWORD(frames) * frameBytes;
+            std::memcpy(static_cast<char*>(buffer) + written,
+                        block->pcm.data() + 2 * (self.mixFrame - block->firstFrame), bytes);
+            self.mixFrame += frames;
+            written += bytes;
+            if (block->final && self.mixFrame == block->endFrame()) return written | BASS_STREAMPROC_END;
+            if (written == length) break;
+        }
+        return written;
     }
 
     static void CALLBACK applyDsp(HDSP, DWORD channel, void* buffer, DWORD length, void* user) {
@@ -150,12 +179,62 @@ bool Audio::prepareMusicData(std::string_view path, std::shared_ptr<const std::s
     return true;
 }
 
+bool Audio::prepareMegamix(std::shared_ptr<const MegamixBlock> intro, double durationMs) {
+    stopMusic();
+    if (!intro || intro->firstFrame || intro->pcm.empty()) return false;
+    impl_->mixBlocks[0] = std::move(intro);
+    impl_->music = BASS_StreamCreate(SampleRate, 2, BASS_SAMPLE_FLOAT, Impl::readMix, impl_.get());
+    if (!impl_->music) {
+        SDL_LogError(SDL_LOG_CATEGORY_AUDIO, "MEGAMIX stream: BASS %d", BASS_ErrorGetCode());
+        impl_->mixBlocks[0].reset();
+        return false;
+    }
+    // Both compressor stages run before the priority-zero chart DSP, with
+    // state preserved across all turns and any replacement of the next card.
+    for (int priority : {2, 1}) {
+        const HFX fx = BASS_ChannelSetFX(impl_->music, BASS_FX_BFX_COMPRESSOR2, priority);
+        BASS_BFX_COMPRESSOR2 params{0, -10, 10, 0.01f, 200, BASS_BFX_CHANALL};
+        if (!fx || !BASS_FXSetParameters(fx, &params)) {
+            SDL_LogError(SDL_LOG_CATEGORY_AUDIO, "MEGAMIX compressor: BASS %d", BASS_ErrorGetCode());
+            stopMusic();
+            return false;
+        }
+    }
+    impl_->duration = durationMs;
+    return true;
+}
+
+bool Audio::queueMegamix(std::shared_ptr<const MegamixBlock> next, double durationMs) {
+    if (!impl_->music || !next || next->pcm.empty() || !BASS_ChannelLock(impl_->music, true)) return false;
+    auto& [current, queued] = impl_->mixBlocks;
+    if (queued && next->firstFrame == queued->endFrame() && impl_->mixFrame >= queued->firstFrame)
+        current.swap(queued);
+    const bool accepted = current && !current->final && current->endFrame() == next->firstFrame &&
+                          impl_->mixFrame < next->endFrame();
+    if (accepted) {
+        queued.swap(next);
+        impl_->duration = durationMs;
+    }
+    BASS_ChannelLock(impl_->music, false);
+    // The obsolete block is released here, outside the channel lock.
+    return accepted;
+}
+
+void Audio::lockMusic(bool lock) {
+    if (impl_->music) BASS_ChannelLock(impl_->music, lock);
+}
+
 void Audio::startMusic() {
     if (impl_->music) impl_->started = BASS_ChannelPlay(impl_->music, false);
 }
 
-bool Audio::playMusic(std::string_view path, bool loop, float gain) {
+bool Audio::playMusic(std::string_view path, bool loop, float gain, uint64_t loopStartFrame) {
     if (!prepareMusic(path, loop, gain)) return false;
+    if (loopStartFrame) {
+        BASS_CHANNELINFO info{};
+        BASS_ChannelGetInfo(impl_->music, &info);
+        BASS_ChannelSetPosition(impl_->music, loopStartFrame * info.chans * sizeof(float), BASS_POS_LOOP);
+    }
     startMusic();
     return impl_->started;
 }
@@ -170,6 +249,8 @@ void Audio::stopMusic() {
         impl_->music = 0;
         impl_->dsp = 0;
         impl_->musicData.reset();
+        impl_->mixBlocks = {};
+        impl_->mixFrame = 0;
     }
     if (impl_->outputLimiter) {
         BASS_ChannelRemoveDSP(impl_->outputMix, impl_->outputLimiter);

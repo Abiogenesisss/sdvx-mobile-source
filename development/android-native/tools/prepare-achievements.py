@@ -67,6 +67,9 @@ def main():
         elif category == 16 and numbers:
             metric, parameter = 'level', numbers[0]
             goal = numbers[-1] if len(numbers) > 1 else 1
+        # 0x1805dc840 checks the unlocked target chart count from 0x1805eb860.
+        elif category == 17 and title.startswith('BLASTER TARGET'):
+            metric = 'blaster'
         if category in (4,5) and 'SOUND VOLTEX' in title and '∇' not in title: metric = ''
         rows.append(dict(id=identifier, category=category, title=title, trophy=value(record+12),
             reward_type=value(record+24), reward=value(record+28), prerequisite=value(record+32),

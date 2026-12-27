@@ -143,6 +143,8 @@ SCENES = {
     }}}),
     "stage_ready": (("ready",), {"ready": {"clips": {
         "matching_out": {"start": "matching_out", "end": "game_start_end"},
+        # 180417b94 jumps to bg_out before 180417be2 hands off to lot_turn.
+        "megamix_out": {"start": "bg_out", "end": 720, "preroll": "matching_out"},
     }}}),
     "hud": (("play_data", "game_hud", "game_hud_ja", "psd_num", "gauge"), {
         "hud_main": {
@@ -209,6 +211,23 @@ SCENES = {
         f"titletext_track_{track}": {"clips": {"in_end": {"start": "in_end", "frames": 1}}}
         for track in ("2nd", "final", "ex")
     }),
+    "blaster": (("ms_sel", "cmn_window"), {
+        # 180281560 and 18028158f toggle the folder mask and pass independently.
+        "panel_blaster": {"clips": {"0": {"start": 0, "frames": 1}},
+                          "options": {"hidden_instances": ["mask_usr", "bpass_f_usr"]}},
+        "panel_blaster_mask": {"source": "panel_blaster", "clips": {"0": {"start": 0, "frames": 1}},
+                               "options": {"hidden_instances": ["bpass_f_usr"],
+                                           "texture_paths": {"mask_usr/text_usr": "message"}}},
+        "bpass_foldar": {"clips": {"loop": {"start": "loop", "frames": 360, "continuous": True}}},
+        "win_music_unlock": {"clips": {
+            "in": {"start": "in", "end": "in_end"},
+            "in_end": {"start": "in_end", "frames": 1, "preroll": "in"},
+            "out": {"start": "out", "end": "out_end"},
+        }, "options": {"exclude": solid_keys("win_music_unlock", 8), "texture_paths": {
+            "jacket_usr": "jacket", "title_usr": "title", "tx_usr": "message",
+            **{f"diff_{i}_usr": f"diff_{i}" for i in range(1, 5)},
+        }}},
+    }, {"level_small_mxm"}),
     "cabinet_timer": (("cmn_sys", "cmn_sys_ja", "psd_num"), {
         **{name: {"clips": {
             "in_timer": {"start": "in_timer", "end": "stop_timer"},

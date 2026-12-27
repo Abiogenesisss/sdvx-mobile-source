@@ -11,8 +11,9 @@ enum class NavigatorCue {
     Introduction, Room, RoomReturn, Depart,
     CrewSelect, CrewConfirmed, AppealCardSelect, AppealCardSaved, Leave,
     Generator, Valkyrie, Mode, Payment, FirstTrack, SecondTrack, FinalTrack, ExtraTrack, SongPrompt,
-    PremiumStart, Matching, ForceIncrease, ForceLevelUp, ForceClassUp,
-    SkillLevelUp, SkillFailed, Total, Continue, ContinueYes, ContinueNo, Saved, FarewellAlternate, Farewell
+    PremiumStart, Matching, ArenaSearch, ForceIncrease, ForceLevelUp, ForceClassUp,
+    SkillLevelUp, SkillFailed, MusicUnlocked, MusicUnlockedAlt, EffectUnlocked,
+    MegamixWin, MegamixLose, MegamixDraw, Total, Continue, ContinueYes, ContinueNo, Saved, FarewellAlternate, Farewell
 };
 
 class Navigator {

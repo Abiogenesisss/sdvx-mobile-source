@@ -154,6 +154,7 @@ std::string commonStageBackground(int number) {
 }
 
 std::string stageBackgroundFolder(const Selection& selection) {
+    if (selection.megamix) return "megamix/background";
     return hasSongBackground(selection) ? selection.presentation("background") : commonStageBackground(selection.background);
 }
 

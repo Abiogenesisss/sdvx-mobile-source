@@ -52,6 +52,7 @@ def songCatalog = file('assets-native/songs/library.json')
 def stageAssets = tasks.register('stageNablaAssets', Sync) {
     def bundledFolders = new JsonSlurper().parse(songCatalog, 'UTF-8')
             .findAll { song -> song.charts.any { it.bundled } }.collect { it.folder }.toSet()
+    bundledFolders.add('megamix') // Shared NEXT AREA jacket, outside the normal song catalog.
     inputs.file(songCatalog)
     outputs.upToDateWhen { false }
     into layout.buildDirectory.dir('nabla-assets')

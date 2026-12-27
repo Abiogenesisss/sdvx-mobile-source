@@ -63,11 +63,18 @@ constexpr Behavior behavior(NavigatorCue cue) {
     case SongPrompt: return {"music06.wav"};
     case PremiumStart: return {"music15.wav"};
     case Matching: return {"match01.wav", "In", "Idle"};
+    case ArenaSearch: return {"arena01.wav"};
     case ForceIncrease: return {"result12.wav"};
     case ForceLevelUp: return {"result13.wav"};
     case ForceClassUp: return {"result14.wav"};
     case SkillLevelUp: return {"result21.wav"};
     case SkillFailed: return {"result22.wav"};
+    case MusicUnlocked: return {"sys04.wav"};
+    case MusicUnlockedAlt: return {"sys05.wav"};
+    case EffectUnlocked: return {"sys06.wav"};
+    case MegamixWin: return {"mm05.wav"};
+    case MegamixLose: return {"mm06.wav"};
+    case MegamixDraw: return {"mm07.wav"};
     case Total: return {"total01.wav"};
     case Continue: return {"end01.wav"};
     case ContinueYes: return {"end03.wav"};

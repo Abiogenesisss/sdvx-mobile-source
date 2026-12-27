@@ -11,6 +11,11 @@ from xml.etree import ElementTree
 from importlib import import_module
 
 
+# 2026101300, soundvoltex.dll RVA 8d0670 and 8d0690. These CP932
+# placeholders occur in the song list and its normalized search keys.
+TITLE_CHARS = str.maketrans({"驩": "Ø", "骭": "ü"})
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("data", type=Path)
@@ -87,7 +92,8 @@ def main():
         selected = source is not None and song_id in requested
         if song_id in requested and source is None:
             skipped.append([song_id,"missing local song directory"])
-        song = dict(id=song_id,folder=folder,title=info.findtext("title_name",""),artist=info.findtext("artist_name",""),
+        song = dict(id=song_id,folder=folder,title=info.findtext("title_name","").translate(TITLE_CHARS),
+                    artist=info.findtext("artist_name",""),
                     version=int(info.findtext("version")),bpm_min=int(info.findtext("bpm_min")),
                     bpm_max=int(info.findtext("bpm_max")),background=int(info.findtext("bg_no")),music=shared,
                     preview=folder+"_pre.s3v",charts=[])

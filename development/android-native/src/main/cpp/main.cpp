@@ -287,14 +287,13 @@ int run(SDL_Window* window) {
     Render render(window);
     Audio audio;
     Cabinet cabinet(render, audio, true);
-    std::unique_ptr<Stage> stage, retiringStage;
+    std::unique_ptr<Stage> stage, warmingStage, retiringStage;
     std::optional<Selection> selection;
     std::optional<Selection> loadingTrack;
-    std::future<std::shared_ptr<const Stage::SongData>> songLoad;
+    std::future<Stage::Preparation> songLoad;
     std::shared_ptr<const Stage::SongData> preparedSong;
     bool stageStarting = false;
     bool stageRestoring = false;
-    PlayOptions options;
     using Activity = ApplicationClock::Activity;
     bool running = true;
     bool landscape = false;
@@ -446,6 +445,7 @@ int run(SDL_Window* window) {
                 continue;
             }
             if (stage) stage->releaseGraphics();
+            if (warmingStage) warmingStage->releaseGraphics();
             if (retiringStage) retiringStage->releaseGraphics();
             cabinet.releaseGraphics();
             render.resetGraphics();
@@ -454,6 +454,7 @@ int run(SDL_Window* window) {
                 stage->restoreGraphics();
                 stageRestoring = true;
             }
+            if (warmingStage) warmingStage->restoreGraphics();
             if (retiringStage) retiringStage->restoreGraphics();
             graphicsLost = false;
             SDL_Log("SDVX graphics restored");
@@ -475,7 +476,7 @@ int run(SDL_Window* window) {
             SDL_Log("SDVX resumed: active clock preserved");
         }
         double now = clockMs();
-        const bool subscreen = !stage && cabinet.landscape();
+        const bool subscreen = stage ? stage->landscape() : cabinet.landscape();
         if (landscape != subscreen) {
             landscape = subscreen;
             showSubscreen(landscape);
@@ -507,7 +508,7 @@ int run(SDL_Window* window) {
             if (cabinet.stageTransition()) cabinet.update(now);
             if (!stageStarting && !stageRestoring && (!cabinet.stageTransition() || cabinet.matchingDeparture())) stage->update(now);
             if (auto result = stage->takeResult()) {
-                options = stage->options();
+                const auto options = stage->options();
                 cabinet.applyStageOptions(options);
                 if (result->retry && now < options.practiceUntil) {
                     cabinet.stageRetried();
@@ -532,53 +533,64 @@ int run(SDL_Window* window) {
             }
             cabinet.update(now);
             auto next = cabinet.takeSelection();
-            if (next) {
-                selection = std::move(next);
-                options = cabinet.options();
-            }
+            if (next) selection = std::move(next);
             const auto* wanted = selection ? &*selection : cabinet.stagePreparation();
             const bool ready = songLoad.valid()
                 && songLoad.wait_for(std::chrono::seconds(0)) == std::future_status::ready;
             const bool graphicsReady = render.afpDataReady();
             const bool sameTrack = loadingTrack && wanted && loadingTrack->id == wanted->id && loadingTrack->folder == wanted->folder
-                && loadingTrack->chart == wanted->chart && loadingTrack->music == wanted->music;
-            if ((ready || preparedSong) && !sameTrack && graphicsReady) {
+                && loadingTrack->chart == wanted->chart && loadingTrack->music == wanted->music
+                && loadingTrack->externalChart == wanted->externalChart && loadingTrack->externalMusic == wanted->externalMusic
+                && loadingTrack->background == wanted->background && loadingTrack->chartKey == wanted->chartKey
+                && loadingTrack->megamix == wanted->megamix;
+            if (loadingTrack && !sameTrack && (!songLoad.valid() || ready) && graphicsReady) {
                 // A player can go back from MATCHING. Let its worker finish
                 // without joining on the render thread or publishing stale data.
                 songLoad = {};
+                if (warmingStage) warmingStage.reset();
+                else if (!retiringStage) render.releaseStageImages();
                 preparedSong.reset();
                 loadingTrack.reset();
-                if (!retiringStage) {
-                    render.releaseStageImages();
-                    render.releaseStageData();
-                }
+                if (!retiringStage) render.releaseStageData();
             }
             if (wanted && !loadingTrack) {
                 loadingTrack = *wanted;
-                songLoad = std::async(std::launch::async, Stage::prepareSong, *wanted);
+                songLoad = std::async(std::launch::async, Stage::prepareTrack, *wanted, cabinet.options(), preparedSong);
                 Stage::queueGraphics(render, *wanted);
-            } else if ((ready || preparedSong) && sameTrack && graphicsReady && !retiringStage) {
-                // Common stage art can upload during NEXT AREA and MATCHING.
-                // The chart-specific queue is added when the Stage is constructed.
-                if (ready) {
-                    preparedSong = songLoad.get();
+            } else if (sameTrack && ready && graphicsReady && !retiringStage) {
+                auto prepared = songLoad.get();
+                if (!warmingStage) {
+                    preparedSong = std::move(prepared.song);
                     Stage::queuePreparedImages(render, *preparedSong);
+                    warmingStage = std::make_unique<Stage>(render, audio, *wanted, prepared.options, cabinet.playerCard(),
+                        cabinet.bestScore(*wanted), preparedSong, true, std::move(prepared.chart));
+                } else {
+                    warmingStage->applyPreparedOptions(prepared.options, std::move(prepared.chart));
                 }
-                if (!next && selection) {
+            }
+            if (sameTrack && warmingStage && !songLoad.valid()) {
+                if (!warmingStage->applyPreparedOptions(cabinet.options())) {
+                    // Rebuild only judgment data for MIRROR/AUTO changes. The
+                    // song, scene, texture residency and decoded PCM stay live.
+                    songLoad = std::async(std::launch::async, Stage::prepareTrack, *wanted, cabinet.options(), preparedSong);
+                } else if (!next && selection && cabinet.stageDepartureComplete(now)) {
                     loadingTrack.reset();
                     SDL_Log("Stage open %s %s", selection->folder.c_str(), selection->difficulty.c_str());
-                    stage = std::make_unique<Stage>(render, audio, *selection, options, cabinet.playerCard(),
-                                                    cabinet.bestScore(*selection), preparedSong, true);
+                    stage = std::move(warmingStage);
                     stage->setTouchControls(controllerMode == ControllerMode::None, now);
                     stageStarting = true;
                     now = clockMs();
                 }
             }
+            // Advance model uploads while the cabinet still owns audio, input
+            // and the outgoing navigator animation. No stage clock runs yet.
+            if (warmingStage && sameTrack) warmingStage->prepareGraphics(false);
         }
         // A page may request rotation during this update. Apply it before its
         // first draw and block input until Android has resized the surface.
-        if (landscape != (!stage && cabinet.landscape())) {
-            landscape = !stage && cabinet.landscape();
+        const bool requestedLandscape = stage ? stage->landscape() : cabinet.landscape();
+        if (landscape != requestedLandscape) {
+            landscape = requestedLandscape;
             showSubscreen(landscape);
             render.setLandscape(landscape);
             cabinet.setDisplayReady(render.displayReady(landscape), now);
@@ -594,7 +606,7 @@ int run(SDL_Window* window) {
         if (drawStage) {
             if (!framePerformance) framePerformance.emplace();
             stage->draw(now);
-            cabinet.drawStageShutter(now);
+            cabinet.drawStageShutter(now, stage->landscape());
         } else {
             framePerformance.reset();
             if (retiringStage) retiringStage->draw(now);

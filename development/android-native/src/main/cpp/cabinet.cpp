@@ -10,6 +10,7 @@
 #include <RmlUi/Core.h>
 #include <nlohmann/json.hpp>
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -47,9 +48,6 @@ constexpr auto EntryOpenLow = "entry_original/audio/se_02_in001_entry_low.wav";
 constexpr auto EntryCloseLow = "entry_original/audio/se_03_out001_entry_low.wav";
 constexpr auto DifficultyOpen = "selection_ui/audio/se_02_in003_difficulty.wav";
 constexpr auto DifficultyClose = "selection_ui/audio/se_03_out004_difficulty.wav";
-constexpr auto EntryOpenHigh = "entry_original/audio/se_02_in002_entry_high.wav";
-constexpr auto EntryCloseHigh = "entry_original/audio/se_03_out002_entry_high.wav";
-constexpr auto PinInput = "entry_original/audio/s12_card_entry_num_input.wav";
 constexpr auto NameDecide = "entry_original/audio/s21_name_entry_decide.wav";
 constexpr auto NameCursor = "entry_original/audio/s22_name_entry_cursor.wav";
 constexpr auto NameCancel = "entry_original/audio/s23_name_entry_cancel.wav";
@@ -67,9 +65,6 @@ constexpr auto KonamiSound = "startup/sd_sram04_logo_konami.wav";
 constexpr std::array ExChallengeSongs{2418, 2417, 2416, 2415, 2419, 2413};
 constexpr int MaxBlasterEnergy = 10000;
 constexpr int GeneratorBatchLimit = 5;
-
-// 18064a400 applies the 2DX sample's attenuation before mixing.
-constexpr float twoDxGain(int attenuation) { return (128 - attenuation) / 127.f; }
 
 int wrap(int value, int size) { return ((value % size) + size) % size; }
 
@@ -119,6 +114,9 @@ void Cabinet::loadCatalogs() {
         const auto challenge = std::find(ExChallengeSongs.begin(), ExChallengeSongs.end(), id);
         if (challenge != ExChallengeSongs.end()) song.challenge = int(challenge - ExChallengeSongs.begin());
         const auto& meta = selectionData.at(std::to_string(id));
+        // Keep progress for external songs even when their media is temporarily absent.
+        if (const int mask = meta.value("blaster_mask", 0))
+            blasterTargets_.emplace(id, BlasterTarget{mask, meta.at("blaster_limit")});
         song.titleKey=meta.at("title_key"); song.artistKey=meta.at("artist_key");
         song.date=meta.at("date"); song.genre=meta.at("genre"); song.contests=meta.at("contests").get<std::vector<int>>();
         song.kana=meta.at("kana"); song.beginner=meta.at("beginner");
@@ -152,16 +150,24 @@ void Cabinet::loadCatalogs() {
                 if (exists(track.asset(arrangement))) track.music = std::move(arrangement);
                 else if (row.contains("music") || !exists(track.asset(shared))) continue;
             }
-            // External imports may contain just the normal-size jacket, or the shared slot-1 image.
+            // 1806221ac..328 searches down from the selected slot, then up.
+            // A missing MXM image can share EXH even if NOV has its own art.
             const auto paddedId = folder.substr(0, folder.find('_'));
             const auto cover = "jk_" + paddedId + "_";
             chart.musicType = row.at("slot").get<int>() - 1;
-            const auto slot = std::to_string(chart.musicType + 1);
-            const std::array jackets{track.jacket,cover+slot+".png",cover+"1_b.png",cover+"1.png",
-                                     cover+slot+"_s.png",cover+"1_s.png"};
-            const auto found = std::ranges::find_if(jackets, [&](const auto& file) { return exists(prefix+file); });
-            if (found == jackets.end()) continue;
-            track.jacket = *found;
+            if (!exists(prefix+track.jacket)) {
+                track.jacket.clear();
+                const int slot = chart.musicType+1;
+                for (int i=1; i<=6 && track.jacket.empty(); ++i) {
+                    const auto name = cover + std::to_string(i <= slot ? slot+1-i : i);
+                    for (const auto suffix : {"_b.png", ".png", "_s.png"}) {
+                        if (!exists(prefix+name+suffix)) continue;
+                        track.jacket = name+suffix;
+                        break;
+                    }
+                }
+                if (track.jacket.empty()) continue;
+            }
             track.externalChart = track.externalMusic = track.externalPreview = external;
             track.preview = exists(prefix + preview) ? preview : "";
             chart.installed = true;
@@ -365,6 +371,9 @@ void Cabinet::restoreGraphics() {
     profileCacheState_.fill(-2);
     entryProfileReady_ = false;
     modeLabelsReady_ = false;
+    blasterMaskText_ = {};
+    if (megamix_) megamix_->match.labelsReady = megamix_->labelsReady = false;
+    if (blasterUnlock_) blasterUnlock_->artReady = false;
     nextAreaLabelsReady_ = false;
     matchingCardReady_ = false;
 }
@@ -399,6 +408,15 @@ void Cabinet::refreshBlasterPass() {
 
 bool Cabinet::blasterPassActive() const {
     return blasterPassActive_ && unixTimeMs() < blasterPassUntil_;
+}
+
+std::string_view Cabinet::blasterRestriction() const {
+    // 18029bc3f, folder 0x9a. PASS affects rewards, not entry eligibility.
+    if (sessionType_ == StartType::Light) return "ライトスタートでは選択できません。";
+    if (sessionType_ == StartType::Premium) return "プレミアムタイムスタートでは選択できません。";
+    if (sessionType_ == StartType::Blaster ||
+        (sessionType_ == StartType::Standard && blasterEnergy_ == MaxBlasterEnergy)) return {};
+    return "BLASTER ENERGYが100%または\nブラスタースタートで選択可能です。";
 }
 
 void Cabinet::loadProfile() {
@@ -451,6 +469,13 @@ void Cabinet::loadProfile() {
     blasterPassLimitDate_ = profile.value("blaster_pass_limit_date", int64_t{0});
     refreshBlasterPass();
     blasterEnergy_ = std::clamp(profile.value("blaster_energy", 0), 0, MaxBlasterEnergy);
+    for (const auto& row : profile.value("blaster_gate", Json::array())) {
+        const auto entry = blasterTargets_.find(row.at("id").get<int>());
+        if (entry == blasterTargets_.end()) continue;
+        auto& target = entry->second;
+        target.plays = std::clamp(row.at("plays").get<int>(), 0, target.limit);
+        target.obtained = row.at("obtained").get<int>() & target.mask;
+    }
     exChallengeUnlocks_ = profile.value("ex_challenge_unlocks", decltype(exChallengeUnlocks_){});
     for (auto& unlocked : exChallengeUnlocks_) unlocked = std::clamp(unlocked, 0, 4);
     skillLevel_ = std::clamp(profile.value("skill_level", 0), 0, 12);
@@ -503,6 +528,7 @@ void Cabinet::loadProfile() {
         adjust(option, (value - optionValue(option)) / (option == Option::Brightness ? 25 : 1));
     }
     options_.fineTiming = profile.value("fine_timing", options_.fineTiming);
+    options_.megamixButtons = profile.value("megamix_bt_select", true);
     options_.setTimingValue(0, profile.value("judgment_timing", options_.timingValue(0)));
     options_.setTimingValue(1, profile.value("display_timing", options_.timingValue(1)));
     const auto records = profile.value("records", Json::object());
@@ -535,6 +561,7 @@ void Cabinet::saveProfile() const {
     profile["entry_needs_name"] = entryNeedsName_;
     profile["options_schema"] = 4;
     profile["fine_timing"] = options_.fineTiming;
+    profile["megamix_bt_select"] = options_.megamixButtons;
     profile["judgment_timing"] = options_.timingValue(0);
     profile["display_timing"] = options_.timingValue(1);
     profile["volume"] = volume_;
@@ -555,6 +582,10 @@ void Cabinet::saveProfile() const {
     profile["blaster_pass_active"] = blasterPassActive_;
     if (blasterPassLimitDate_ > 0) profile["blaster_pass_limit_date"] = blasterPassLimitDate_;
     profile["blaster_energy"] = blasterEnergy_;
+    auto& gate = profile["blaster_gate"] = Json::array();
+    for (const auto& [id, target] : blasterTargets_)
+        if (target.plays > 0)
+            gate.push_back({{"id", id}, {"plays", target.plays}, {"obtained", target.obtained}});
     profile["ex_challenge_unlocks"] = exChallengeUnlocks_;
     profile["skill_level"] = skillLevel_;
     profile["skill_title"] = skillTitle_;
@@ -716,8 +747,25 @@ std::array<int, 6> Cabinet::playerRadar(const Chart& chart, int score, int exSco
     return result;
 }
 
-std::pair<int, int> Cabinet::chartRange(const Song& entry, bool challenge) const {
+std::pair<int, int> Cabinet::chartRange(const Song& entry, FolderKind kind) const {
+    if (megamix_) {
+        if (kind == FolderKind::BlasterGate || kind == FolderKind::ExChallenge) return {};
+        return {0, entry.megamixCharts};
+    }
     const int count = int(entry.charts.size());
+    if (kind == FolderKind::BlasterGate) {
+        const auto found = blasterTargets_.find(entry.charts.front().track.id);
+        if (found == blasterTargets_.end()) return {};
+        // 18028f5ed drops acquired targets. NABLA registers either the regular
+        // difficulty ladder (NOV/ADV/EXH/MXM) or only the extra XCD slot.
+        const auto& target = found->second;
+        const int pending = target.mask & ~target.obtained;
+        const auto eligible = [pending](const Chart& c) { return pending & (1 << c.musicType); };
+        const auto first = std::ranges::find_if(entry.charts, eligible);
+        const auto last = std::find_if_not(first, entry.charts.end(), eligible);
+        return {int(first - entry.charts.begin()), int(last - entry.charts.begin())};
+    }
+    const bool challenge = kind == FolderKind::ExChallenge;
     if (entry.challenge < 0) return {0, challenge ? 0 : count};
     const int unlocked = std::min(count, exChallengeUnlocks_[entry.challenge]);
     if (!challenge) return {0, unlocked};
@@ -742,12 +790,16 @@ bool Cabinet::folderChartRows(FolderKind kind) {
 std::vector<std::pair<int, int>> Cabinet::folderRows(const SongFolder& folder) const {
     using enum FolderKind;
     std::vector<std::pair<int, int>> rows;
+    if (folder.kind == MixSlot) {
+        for (const auto& pick : megamix_->own) rows.emplace_back(pick.song, pick.chart);
+        return rows;
+    }
     const bool fixed = folderChartRows(folder.kind);
     if (folder.kind == SkillLevels || folder.kind == SkillLevel) {
         for (const auto& course : courses_)
             if (course.level > 0 && (folder.kind == SkillLevels || course.level == folder.value))
                 for (const auto& [song, chart] : course.tracks) {
-                    const auto [begin, end] = chartRange(songs_[song], false);
+                    const auto [begin, end] = chartRange(songs_[song]);
                     if (chart >= begin && chart < end) rows.emplace_back(song, chart);
                 }
         std::sort(rows.begin(), rows.end());
@@ -759,7 +811,7 @@ std::vector<std::pair<int, int>> Cabinet::folderRows(const SongFolder& folder) c
     const Result potential{.outcome = "puc", .grade = "s", .score = 10000000};
     for (int s = 0; s < int(songs_.size()); ++s) {
         const auto& song = songs_[s];
-        const auto [begin, end] = chartRange(song, folder.kind == ExChallenge);
+        const auto [begin, end] = chartRange(song, folder.kind);
         if (begin == end) continue;
         bool included = true;
         switch (folder.kind) {
@@ -848,7 +900,7 @@ void Cabinet::rebuildFolders(FolderKind group, int groupValue) {
         // 1802390e0 selects the best difficulty of each song, then the top 50 per axis.
         std::array<std::vector<int>, 6> axes;
         for (const auto& song : songs_) {
-            const auto [begin, end] = chartRange(song, false);
+            const auto [begin, end] = chartRange(song);
             std::array<int, 6> best{};
             for (int c = begin; c < end; ++c) {
                 const auto record = records_.find(song.charts[c].recordKey);
@@ -942,6 +994,7 @@ void Cabinet::rebuildFolders(FolderKind group, int groupValue) {
     };
 
     addMain(All, 0, "ALL");
+    if (megamix_) addMain(MixSlot, 0, "MIX SLOT");
     for (int i = 0; i < int(kana.size()); ++i) addMain(Kana, i, kana[i]);
     for (int level = 1; level <= 20; ++level) addMain(Level, level, "LEVEL " + std::to_string(level), level >= 17);
     addMain(Grades, 0, "スコアグレード", true);
@@ -957,6 +1010,8 @@ void Cabinet::rebuildFolders(FolderKind group, int groupValue) {
     if (forceFolderCharts_.size() == 50) addMain(ForcePotential, 0, "VOLFORCE POTENTIAL");
     addMain(EffectRadar, 0, "EFFECT RADAR", true);
     if (!records_.empty()) addMain(PlayerRadar, 0, "PLAYER RADAR", true);
+    const SongFolder gate{BlasterGate, 0, "BLASTER GATE"};
+    if (!blasterTargets_.empty() && !folderRows(gate).empty()) songFolders_.push_back(gate);
     const SongFolder challenge{ExChallenge, 0, "EXTRACK CHALLENGE"};
     if (exTrack() && !folderRows(challenge).empty()) songFolders_.push_back(challenge);
     addMain(Beginner, 0, "初めての方へオススメ");
@@ -964,7 +1019,7 @@ void Cabinet::rebuildFolders(FolderKind group, int groupValue) {
     for (auto& folder : songFolders_) {
         const auto rows = folderRows(folder);
         folder.count = int(rows.size());
-        if (rows.empty() || records_.empty()) continue;
+        if (rows.empty() || records_.empty() || folder.kind == BlasterGate) continue;
 
         // 18028b8e0 takes the minimum lamp and grade over the folder's charts.
         const int variants = folderChartRows(folder.kind) ? 1 : int(folder.badges.size());
@@ -972,7 +1027,7 @@ void Cabinet::rebuildFolders(FolderKind group, int groupValue) {
             int lamp = 7, grade = 10;
             for (const auto& [s, c] : rows) {
                 const auto& song = songs_[s];
-                const auto [begin, end] = chartRange(song, folder.kind == ExChallenge);
+                const auto [begin, end] = chartRange(song, folder.kind);
                 const auto& chart = song.charts[c < 0 ? std::clamp(difficulty, begin, end - 1) : c];
                 const auto saved = records_.find(chart.recordKey);
                 if (saved == records_.end()) {
@@ -994,7 +1049,7 @@ void Cabinet::rebuildFolders(FolderKind group, int groupValue) {
 }
 
 int Cabinet::displayChart(const Song& entry) const {
-    const auto [begin, end] = chartRange(entry, exChallengeFolder());
+    const auto [begin, end] = chartRange(entry, activeFolderKind());
     return std::clamp(exChallengeFolder() ? chartIndex_ : preferredChart_, begin, end - 1);
 }
 
@@ -1006,7 +1061,7 @@ void Cabinet::rebuildSongs() {
     auto filtered = folderRows(folder);
     // Empty folders leave focus on the folder row. The settings preview keeps
     // its previous song until there is a new valid selection.
-    if (filtered.empty()) {
+    if (filtered.empty() || (folder.kind == FolderKind::BlasterGate && !blasterRestriction().empty())) {
         wheelIndex_ = activeFolder_;
         activeFolder_ = -1;
         wheel_ = Wheel::Folder;
@@ -1015,7 +1070,7 @@ void Cabinet::rebuildSongs() {
         return;
     }
 
-    std::stable_sort(filtered.begin(), filtered.end(), [&](auto a, auto b) {
+    if (folder.kind != FolderKind::MixSlot) std::stable_sort(filtered.begin(), filtered.end(), [&](auto a, auto b) {
         const auto& x = songs_[a.first];
         const auto& y = songs_[b.first];
         const auto& xc = x.charts[a.second < 0 ? displayChart(x) : a.second];
@@ -1141,7 +1196,8 @@ void Cabinet::moveSongList(int steps) {
 }
 
 void Cabinet::startSongSelectionAudio() {
-    const bool previewSelected = wheel_ == Wheel::Songs && chart().installed && chart().track.id != AutomationParadise2019;
+    const bool previewSelected = !megamixLevels() && wheel_ == Wheel::Songs && chart().installed
+        && chart().track.id != AutomationParadise2019;
     if (audio_.playMusic(SongSelectMusic, true, previewSelected ? 0.f : 1.f))
         activeMusic_ = SongSelectMusic;
     previewAt_ = previewSelected ? now_ + SongPreviewDelay : -1;
@@ -1171,6 +1227,12 @@ void Cabinet::enter(Page next, bool newTrack) {
     sortOpen_=songConfirm_=songConfirmAccept_=false; songOverlayOutAt_=-1;
     page_ = next;
     if (page_ == Page::Songs) songScrollIndex_ = songScrollFrame_ = -1.f;
+    if (page_ == Page::Songs && megamixLevels()) {
+        // MATCHING and a cancelled stage return to the rival list without a new payment.
+        megamix_->entered = now_;
+        megamix_->leaving = -1;
+        megamix_->stage = {};
+    }
     cardFilterOpen_ = false;
     messageUntil_ = 0;
     achievementPopupAt_ = -1;
@@ -1187,7 +1249,7 @@ void Cabinet::enter(Page next, bool newTrack) {
     previewAt_ = -1;
     songPromptPending_ = page_ == Page::Songs && newTrack && track_ == 1 && sessionType_ != StartType::Premium;
     songPromptAt_ = -1;
-    if (page_ == Page::Songs && newTrack && exTrack()) {
+    if (page_ == Page::Songs && newTrack && exTrack() && sessionType_ == StartType::Standard) {
         activeFolder_ = 0;
         rebuildFolders();
         const auto challenge = std::find_if(songFolders_.begin(), songFolders_.end(),
@@ -1204,7 +1266,14 @@ void Cabinet::enter(Page next, bool newTrack) {
             }) - visibleSongs_.begin());
             chartIndex_ = displayChart(song());
         }
-    } else if (page_ == Page::Songs && songFoldersDirty_) {
+    } else if (page_ == Page::Songs && (songFoldersDirty_ || (newTrack && exTrack()))) {
+        if (blasterFolder()) {
+            const auto [begin, end] = chartRange(song(), FolderKind::BlasterGate);
+            if (begin == end) {
+                wheel_ = Wheel::Folder;
+                wheelIndex_ = activeFolder_;
+            }
+        }
         rebuildFolders(folderGroup_, folderGroupValue_);
         rebuildSongs();
     }
@@ -1219,15 +1288,16 @@ void Cabinet::enter(Page next, bool newTrack) {
         music = "menu/audio/bgm_ver7_01_title.wav";
         break;
     case Page::Pin: case Page::Room: case Page::Generator: case Page::Valkyrie:
-    case Page::Caution: case Page::Mode: case Page::Credit: case Page::Crew: case Page::Skill:
+    case Page::Caution: case Page::Mode: case Page::Credit: case Page::Crew: case Page::Skill: case Page::MixFormat:
         music = "menu/audio/bgm_ver7_02_modeselect.wav"; break;
+    case Page::Matchmake: music = "megamix/match/sound/arena.wav"; break;
     case Page::Matching:
         music = "flow/matching.wav";
         matchingGo_ = matchingSound_ = false;
         matchingCardReady_ = false;
         break;
     case Page::Result: music = "result/bgm.wav"; break;
-    case Page::Summary: music = "entry_flow/total.wav"; break;
+    case Page::Summary: music = megamix_ ? "result/bgm.wav" : "entry_flow/total.wav"; break;
     case Page::Exit: if (premiumExit()) music = activeMusic_; break;
     case Page::Settings: music = activeMusic_; break;
     default: break;
@@ -1235,7 +1305,9 @@ void Cabinet::enter(Page next, bool newTrack) {
     if (music != activeMusic_) {
         activeMusic_.clear();
         if (music.empty()) audio_.stopMusic();
-        else if (audio_.playMusic(music, true)) activeMusic_ = std::move(music);
+        else if (page_ == Page::Matchmake ? audio_.playMusic(music, true, .71659445f, 68727)
+                                          : audio_.playMusic(music, true))
+            activeMusic_ = std::move(music);
     }
     if (page_ == Page::Songs && !transition_) startSongSelectionAudio();
     if (page_ == Page::Result) {
@@ -1269,7 +1341,7 @@ void Cabinet::enter(Page next, bool newTrack) {
         break;
     }
     case Page::Room:
-        if (previous == Page::Credit) {
+        if (previous == Page::Credit || previous == Page::MixFormat) {
             roomStarted_ = now_;
             roomFocus_ = 1;
             cue = Room;
@@ -1285,11 +1357,16 @@ void Cabinet::enter(Page next, bool newTrack) {
         cue = page_ == Page::Generator ? Generator : Valkyrie;
         break;
     case Page::Mode:
+        megamix_.reset();
         if (previous != Page::Credit) modeStarted_ = now_;
         if (previous == Page::Pin) play("entry_flow/mode.wav");
         if (previous != Page::Credit && previous != Page::Settings) cue = Mode;
         break;
     case Page::Credit: play(EntryOpenLow); break;
+    case Page::MixFormat:
+        setMatchPhase(MegamixMatch::Phase::Format);
+        break;
+    case Page::Matchmake: cue = Matching; break;
     case Page::Caution:
         cautionOpened_ = cautionClosing_ = false;
         render_.queueAfp("shutter_nabla", "shutter_default", "loop");
@@ -1340,7 +1417,11 @@ void Cabinet::enter(Page next, bool newTrack) {
         skillTitleAt_ = skillTitleFocusAt_ = skillTitleDecidedAt_ = -1;
         skillBonusPhase_ = SkillBonusPhase::Pending;
         skillResultIntroMs_ = skillChangeAt_ = skillChangeEnd_ = 0;
-        if (activeCourse_) {
+        if (megamix_) {
+            summaryCountDone_ = true;
+            cue = result_.outcome == "win" ? MegamixWin : result_.outcome == "lose" ? MegamixLose : MegamixDraw;
+            play("megamix/sound/result.wav", .70003f);
+        } else if (activeCourse_) {
             skillResultIntroMs_ = render_.afpDuration("skill_effects", skillResultIntro(), "in");
             if (skillPanelChanged_) {
                 // The skill_total_info clip ends on the original skill_change_in label.
@@ -1372,12 +1453,14 @@ void Cabinet::enter(Page next, bool newTrack) {
         navigator_.result(result_, resultChangedLamp_, selectedCrew_, now_, resultShineDuration_);
         if (resultShineDuration_ > 0) play(resultGradeSound_);
     }
-    else if (page_ == Page::Room && previous == Page::Credit) navigator_.enqueue(cue, now_);
-    else if (page_ != Page::Pin && page_ != Page::Settings && page_ != Page::Credit && page_ != Page::Crew
+    else if (page_ == Page::Room && (previous == Page::Credit || previous == Page::MixFormat)) navigator_.enqueue(cue, now_);
+    else if (page_ != Page::Pin && page_ != Page::Settings && page_ != Page::Credit && page_ != Page::MixFormat && page_ != Page::Crew
         && !(page_ == Page::Mode && previous == Page::Credit)
         && !(page_ == Page::Songs && newTrack && transition_ && transition_->newTrack)
         && !(page_ == Page::Caution && previous == Page::Room)
         && !(page_ == Page::Room && previous == Page::Crew)) navigator_.play(cue, selectedCrew_, now_);
+    if (page_ == Page::Matchmake)
+        setMatchPhase(megamix_->match.local ? MegamixMatch::Phase::Search : MegamixMatch::Phase::RoomCode);
     if (page_ == Page::Settings) {
         optionFocus_ = 0;
         optionPopup_ = -1;
@@ -1386,7 +1469,8 @@ void Cabinet::enter(Page next, bool newTrack) {
 
 void Cabinet::startTrackSelection() {
     if (sessionType_ == StartType::Premium && practiceUntil_ == 0) practiceUntil_ = now_ + 600000;
-    if (sessionType_ == StartType::Skill) go(Page::Skill);
+    if (megamix_) go(Page::Matchmake);
+    else if (sessionType_ == StartType::Skill) go(Page::Skill);
     else go(Page::Songs, true);
 }
 
@@ -1423,9 +1507,11 @@ void Cabinet::go(Page next, bool track) {
         searchEditing_ = false;
         resetInput();
     }
-    if ((page_ == Page::Songs || page_ == Page::Skill || page_ == Page::Result) && next == Page::Matching) {
+    if (((page_ == Page::Songs || page_ == Page::Skill || page_ == Page::Result) && next == Page::Matching)
+        || (page_ == Page::Songs && megamix_ && next == Page::Stage)) {
         if (page_ != Page::Result) quickRetries_ = 0;
-        render_.queueAfp("stage_ready", "ready", "matching_out");
+        stageOptions_.randomSeed = SDL_rand_bits();
+        render_.queueAfp("stage_ready", "ready", megamix_ ? "megamix_out" : "matching_out");
         nextAreaLabelsReady_ = false;
         transition_ = Transition{next, now_, render_.afpDuration("next_area", "loading", "loading_in"),
             1800, render_.afpDuration("next_area", "loading", "loading_out"), TransitionKind::NextArea};
@@ -1436,15 +1522,16 @@ void Cabinet::go(Page next, bool track) {
         }
         previewAt_ = -1;
         play("flow/se_08_big03_musicselect_nextarea.wav");
-        SDL_Log("SDVX NEXT AREA %s track=%d", chart().track.title.c_str(), track_);
+        if (megamix_) audio_.startEffectLoop("megamix/match/sound/lottery-loop.wav", .56234133f);
+        SDL_Log("SDVX NEXT AREA %s track=%d", stageTrack().title.c_str(), track_);
         return;
     }
     if (page_ == Page::Matching && next == Page::Stage) {
+        pendingSelection_ = *stagePreparation();
         const auto panelOut = characterView_ ? 0. : render_.afpDuration("matching", "maching_ue", "mat_comp");
         transition_ = Transition{next, now_, panelOut, 0, render_.afpDuration("stage_ready", "ready", "matching_out"),
             TransitionKind::MatchingOut, TransitionPhase::WaitingForStage};
         navigator_.play(NavigatorCue::Leave, selectedCrew_, now_);
-        pendingSelection_ = chart().track;
         return;
     }
     if (page_ == Page::Matching) navigator_.play(NavigatorCue::Leave, selectedCrew_, now_);
@@ -1457,7 +1544,7 @@ void Cabinet::go(Page next, bool track) {
     const auto name = loading ? "loading" : "shutter_default";
     // CAUTION already covers the old scene. RESULT needs to close the cabinet
     // shutter before the song wheel and its announcement can appear together.
-    const bool alreadyCovered = page_ == Page::Caution && (intro || next == Page::Skill);
+    const bool alreadyCovered = page_ == Page::Caution && (intro || next == Page::Skill || next == Page::Matchmake);
     const double in = alreadyCovered ? 0 : render_.afpDuration(folder, name, loading ? "loading_in" : "in");
     const double out = render_.afpDuration(folder, name, loading ? "loading_out" : "out");
     if ((in > 0 || alreadyCovered) && out > 0) {
@@ -1477,7 +1564,7 @@ void Cabinet::go(Page next, bool track) {
         if (track && !intro) navigator_.play(trackIntroCue(), selectedCrew_, now_);
     } else {
         enter(next, track);
-        if (next == Page::Stage) pendingSelection_ = chart().track;
+        if (next == Page::Stage) pendingSelection_ = stageTrack();
     }
 }
 
@@ -1579,10 +1666,17 @@ void Cabinet::update(double nowMs) {
         const double hold = transition.holdMs;
         if (transition.phase == TransitionPhase::Covering) {
             if (now_ < covered + hold) return;
+            if (transition.kind == TransitionKind::NextArea && transition.next == Page::Stage) {
+                // The two seats were filled before song select. Keep loading_loop
+                // up until the battle world can draw, without a second search.
+                pendingSelection_ = *stagePreparation();
+                transition.phase = TransitionPhase::WaitingForStage;
+                return;
+            }
             enter(transition.next, transition.newTrack);
             if (transition.next == Page::Stage) {
                 transition.phase = TransitionPhase::WaitingForStage;
-                pendingSelection_ = chart().track;
+                pendingSelection_ = stageTrack();
                 return;
             }
             transition.phase = TransitionPhase::Opening;
@@ -1623,6 +1717,13 @@ void Cabinet::update(double nowMs) {
         }
         return;
     }
+    if (page_ == Page::Songs && megamixLevels() && megamix_->leaving >= 0) {
+        if (now_ - megamix_->leaving >= render_.afpDuration("megamix/select", "window_megamix_level_sel", "out")) {
+            if (megamix_->choosingRival()) launchMegamix();
+            else changeMegamixStep(MegamixSelection::Step::RivalLevels);
+        }
+        return;
+    }
     if (page_==Page::Songs && songOverlayOutAt_>=0) {
         const auto movie=sortOpen_?"sort":"window_select";
         if (now_-songOverlayOutAt_>=render_.afpDuration("selection_ui",movie,"out")) {
@@ -1651,8 +1752,9 @@ void Cabinet::update(double nowMs) {
         resetInput();
     }
     if (page_ == Page::Settings
-        && ((settingsReturn_ == Page::Songs && sessionType_ != StartType::Premium && now_ - coveredAt_ >= SongTime)
-            || (settingsReturn_ == Page::Matching && now_ - coveredAt_ >= MatchTime))) {
+        && ((settingsReturn_ == Page::Songs && sessionType_ != StartType::Premium && now_ - coveredAt_ >= songTime())
+            || (settingsReturn_ == Page::Matching && now_ - coveredAt_ >= MatchTime)
+            || (settingsReturn_ == Page::Matchmake && now_ >= megamix_->match.deadline))) {
         if (lanePreview_) {
             lanePreview_.reset();
             audio_.stopPreview(true);
@@ -1773,9 +1875,12 @@ void Cabinet::update(double nowMs) {
             play(EntryCloseHigh);
         }
     }
+    if (page_ == Page::MixFormat || page_ == Page::Matchmake) {
+        updateMegamixMatch();
+        return;
+    }
     if (page_ == Page::Credit && paymentAcceptedAt_ >= 0) {
-        const auto menuEnd = paymentAcceptedAt_ + render_.afpDuration("payment", "paseli_credit", "out");
-        if (now_ < menuEnd) return;
+        if (now_ < paymentMenuEnd()) return;
         if (paymentCanceled_) {
             enter(Page::Mode);
             return;
@@ -1790,8 +1895,12 @@ void Cabinet::update(double nowMs) {
             }
         }
         const double modeOutAt = paymentModeOutAt();
+        if (megamix_ && modeOutAt >= 0 && now_ >= modeOutAt && !megamix_->match.modeOut) {
+            megamix_->match.modeOut = true;
+            play("megamix/match/sound/mode-out.wav", .7079458f);
+        }
         if (modeOutAt >= 0 && now_ - modeOutAt >= render_.afpDuration("mode_flow", "mode_current", "out"))
-            enter(Page::Room);
+            enter(megamix_ ? Page::MixFormat : Page::Room);
         return;
     }
     if (page_ == Page::Exit) {
@@ -1831,6 +1940,24 @@ void Cabinet::update(double nowMs) {
     if (page_ == Page::Result && forceDone_ && !resultVoicePending() && resultRewardsAt_ < 0 &&
         elapsed >= render_.afpDuration("result_original", "result_all_default", "in"))
         resultRewardsAt_ = now_;
+    if (page_ == Page::Result && blasterUnlock_ && resultRewardsAt_ >= 0) {
+        auto& window = *blasterUnlock_;
+        if (window.opened < 0) {
+            if (!navigator_.readyForVoice()) return;
+            window.opened = now_;
+            play(EntryOpenLow);
+            // 18025d5d5 uses 13_system slot 5 for INF/XCD and 3 or 4 for regular charts.
+            const auto cue = (window.mask & (1 << 3)) ? NavigatorCue::EffectUnlocked
+                : SDL_rand(2) ? NavigatorCue::MusicUnlockedAlt : NavigatorCue::MusicUnlocked;
+            navigator_.play(cue, selectedCrew_, now_);
+        } else if (window.closing >= 0) {
+            if (now_ - window.closing >= render_.afpDuration("blaster", "win_music_unlock", "out"))
+                blasterUnlock_.reset();
+        } else if (now_ - window.opened >= render_.afpDuration("blaster", "win_music_unlock", "in") + 4000) {
+            confirm();
+        }
+        return;
+    }
     if (page_ == Page::Summary) {
         const double resultAge = elapsed - skillResultIntroMs_;
         if (activeCourse_ && !skillPassed() && !skillFailureSpoken_ && resultAge >= 0) {
@@ -1959,9 +2086,10 @@ void Cabinet::update(double nowMs) {
         go(sessionResults_.empty() ? Page::Saved : Page::Summary);
         return;
     }
-    if (page_ == Page::Songs && sessionType_ != StartType::Premium && elapsed >= SongTime) {
+    if (page_ == Page::Songs && sessionType_ != StartType::Premium && elapsed >= songTime()) {
         if (sortOpen_) { closeSongOverlay(false); return; }
         if (songConfirm_) { confirm(); return; }
+        if (megamix_) { confirmMegamix(true); return; }
         if (activeFolder_ < 0) {
             rebuildFolders();
             activeFolder_ = 0;
@@ -1971,7 +2099,7 @@ void Cabinet::update(double nowMs) {
         std::vector<std::pair<int,int>> playable;
         for (int index = 0; index < int(visibleSongs_.size()); ++index) {
             const auto& entry = songs_[visibleSongs_[index]];
-            const auto [begin, end] = chartRange(entry, exChallengeFolder());
+            const auto [begin, end] = chartRange(entry, activeFolderKind());
             const int fixed = visibleCharts_[index];
             for (int chart = begin; chart < end; ++chart)
                 if (entry.charts[chart].installed && (fixed < 0 || fixed == chart))
@@ -2031,6 +2159,7 @@ void Cabinet::setDisplayReady(bool ready, double now) {
         // Orientation changes are asynchronous. Start the submonitor's authored
         // entrance only after its surface is visible; session clocks keep running.
         if (landscape()) entered_ += now - displayWaitingAt_;
+        if (page_ == Page::Matchmake && landscape()) megamix_->match.padAt = now;
         if (transition_) transition_->started += now - displayWaitingAt_;
         displayWaitingAt_ = -1;
     }
@@ -2043,11 +2172,33 @@ std::optional<Selection> Cabinet::takeSelection() {
     return next;
 }
 
-const Selection* Cabinet::stagePreparation() const {
+const Selection* Cabinet::stagePreparation() {
     const bool matching = page_ == Page::Matching
         || (page_ == Page::Settings && settingsReturn_ == Page::Matching);
-    if (transition_ ? transition_->next == Page::Matching : matching) return &chart().track;
-    return nullptr;
+    if (transition_ ? transition_->kind != TransitionKind::NextArea : !matching) return nullptr;
+
+    // Matching can change the chart options. Keep the roll chosen at NEXT AREA.
+    const auto seed = stageOptions_.randomSeed;
+    stageOptions_ = options_;
+    stageOptions_.randomSeed = seed;
+    stageOptions_.trackNumber = track_;
+    stageOptions_.practiceUntil = practiceUntil_;
+    stageOptions_.autoRetry &= sessionType_ == StartType::Premium;
+    if (activeCourse_) {
+        stageOptions_.courseTracks = static_cast<int>(courses_[*activeCourse_].tracks.size());
+        // 1805f65f0 supplies the previous result's unrounded rate to 1804b3750.
+        stageOptions_.permissiveRate = track_ == 1 ? 1 : sessionResults_.back().result.gauge;
+        stageOptions_.excessive = stageOptions_.ultra = stageOptions_.ars =
+            stageOptions_.sCritical = stageOptions_.autoPlay = false;
+    }
+    if (sessionType_ == StartType::Light) {
+        stageOptions_.ultra = stageOptions_.ars = stageOptions_.sCritical = stageOptions_.exScore = false;
+    }
+    if (megamix_) {
+        stageOptions_.excessive = stageOptions_.ultra = stageOptions_.ars = false;
+        stageOptions_.sCritical = stageOptions_.exScore = false;
+    }
+    return &stageTrack();
 }
 
 bool Cabinet::stageTransition() const {
@@ -2073,13 +2224,20 @@ void Cabinet::stageLoaded(double nowMs) {
         return;
     }
     shutter.started = nowMs - shutter.inMs - shutter.holdMs;
+    if (shutter.kind == TransitionKind::NextArea) {
+        enter(Page::Stage);
+        return;
+    }
     play(ShutterOut);
 }
 
 void Cabinet::applyStageOptions(const PlayOptions& options) {
     const bool retryChanged = sessionType_ == StartType::Premium && options_.autoRetry != options.autoRetry;
+    const bool buttonsChanged = megamix_ && options_.megamixButtons != options.megamixButtons;
     if (options_.speed == options.speed && options_.displayOffset == options.displayOffset
-        && options_.judgmentOffset == options.judgmentOffset && options_.fineTiming == options.fineTiming && !retryChanged) return;
+        && options_.judgmentOffset == options.judgmentOffset && options_.fineTiming == options.fineTiming &&
+        !retryChanged && !buttonsChanged) return;
+    if (buttonsChanged) options_.megamixButtons = stageOptions_.megamixButtons = options.megamixButtons;
     options_.speed = stageOptions_.speed = options.speed;
     options_.displayOffset = stageOptions_.displayOffset = options.displayOffset;
     options_.judgmentOffset = stageOptions_.judgmentOffset = options.judgmentOffset;
@@ -2101,6 +2259,19 @@ void Cabinet::stageFinished(const Result& result, double nowMs) {
         return;
     }
     result_ = result;
+    if (megamix_) {
+        // The twelve excerpts have no individual clear lamps, best scores or VOLFORCE.
+        if (!result.autoPlay) {
+            // 1805f8d64, mode 7, reward 0x1c. Pay once for the match.
+            sessionBlocks_ = 400;
+            blocks_ += sessionBlocks_;
+            updateAchievements();
+        }
+        megamix_->labelsReady = false;
+        saveProfile();
+        go(Page::Summary);
+        return;
+    }
     resultBlasterBefore_ = blasterEnergy_;
     const auto& track = chart().track;
     const auto previous = record(track);
@@ -2145,9 +2316,25 @@ void Cabinet::stageFinished(const Result& result, double nowMs) {
         resultBlocks_ = stageBlocks(track.level, result, sessionPaidWithPaseli_, 99999999 - blocks_);
         blocks_ += resultBlocks_.total();
         sessionBlocks_ += resultBlocks_.total();
-        // 1803b70a0 and the recording: Standard and a completed Premium track
-        // contribute 867 hundredths. BLASTER PASS doubles the gain.
-        if (sessionType_ == StartType::Standard || sessionType_ == StartType::Premium)
+        if (blasterFolder()) {
+            // Commit a reserved STANDARD charge with the manual result. Backing
+            // out of MATCHING, cancelling a stage and AUTO never spend a charge.
+            if (sessionType_ == StartType::Standard) resultBlasterBefore_ = blasterEnergy_ = 0;
+            auto& target = blasterTargets_.at(track.id);
+            // 1805f4420 and 1805eb5a0. Count attempts across difficulties and
+            // keep these optional challenges independent of the open song library.
+            ++target.plays;
+            int award = 0;
+            if (target.plays >= target.limit) award = target.mask;
+            else if (lampRank(result.outcome) >= lampRank("comp") || (blasterPassActive() && !result.grade.empty()))
+                award = target.mask & ((2 << chart().musicType) - 1);
+            if (const int added = award & ~target.obtained) {
+                target.obtained |= added;
+                blasterUnlock_.emplace(BlasterUnlock{added});
+                render_.queueAfp("blaster", "win_music_unlock", "in");
+            }
+        }
+        if (showsBlasterEnergy())
             blasterEnergy_ = std::min(MaxBlasterEnergy, blasterEnergy_ + 867 * (blasterPassActive() ? 2 : 1));
         if (exTrack() && exChallengeFolder() && lampRank(result.outcome) >= lampRank("comp"))
             exChallengeUnlocks_[song().challenge] = chartIndex_ + 1;
@@ -2187,10 +2374,10 @@ std::span<const Cabinet::PaymentOffer> Cabinet::modePayments(int mode) {
         PaymentOffer{"6_pay_text_01a", 2, false, StartType::Skill}
     };
     static constexpr std::array premium{PaymentOffer{"6_pay_text_01e", 411, true, StartType::Premium}};
-    static constexpr std::array blaster{PaymentOffer{"6_pay_text_01d", 411, true, std::nullopt}};
+    static constexpr std::array blaster{PaymentOffer{"6_pay_text_01d", 411, true, StartType::Blaster}};
     static constexpr std::array megamix{
-        PaymentOffer{"6_pay_text_01f", 206, true, std::nullopt},
-        PaymentOffer{"6_pay_text_01f", 2, false, std::nullopt}
+        PaymentOffer{"6_pay_text_01f", 206, true, StartType::Megamix},
+        PaymentOffer{"6_pay_text_01f", 2, false, StartType::Megamix}
     };
     static constexpr std::array arena{
         PaymentOffer{"6_pay_text_01h", 206, true, std::nullopt},
@@ -2198,11 +2385,11 @@ std::span<const Cabinet::PaymentOffer> Cabinet::modePayments(int mode) {
         PaymentOffer{"6_pay_text_01h", 2, false, std::nullopt}
     };
     switch (mode) {
-    case 0: return blaster;
+    case BlasterMode: return blaster;
     case SkillMode: return skill;
     case PremiumMode: return premium;
     case NormalMode: return normal;
-    case 5: return megamix;
+    case MegamixMode: return megamix;
     case 6: case 7: return arena;
     default: return {};
     }
@@ -2239,6 +2426,8 @@ void Cabinet::startSession(const PaymentOffer& offer) {
         notice(offer.paseli ? "PASELI が不足しています" : "CREDIT が不足しています");
         return;
     }
+    megamix_.reset();
+    if (*offer.session == StartType::Megamix && !prepareMegamix()) return;
     balance -= offer.price;
     ++playCount_;
     const auto day = localDay(), week = (day + 3) / 7;
@@ -2258,7 +2447,7 @@ void Cabinet::startSession(const PaymentOffer& offer) {
     sessionType_ = *offer.session;
     sessionPaidWithPaseli_ = offer.paseli;
     paymentReceiptPrice_ = offer.paseli ? offer.price : 0;
-    track_ = 1;
+    track_ = megamix_ ? 3 : 1;
     activeCourse_.reset();
     skillLevelBefore_ = skillLevel_;
     skillTitleBefore_ = skillTitle_;
@@ -2268,7 +2457,20 @@ void Cabinet::startSession(const PaymentOffer& offer) {
     practiceUntil_ = 0;
     sessionResults_.clear();
     sessionPackets_ = sessionBlocks_ = 0;
-    wheel_ = Wheel::Songs; rebuildFolders(); activeFolder_=0; rebuildSongs();
+    if (sessionType_ == StartType::Blaster && continuing_ && !exChallengeFolder()) {
+        // Continuing from an EX TRACK keeps the previous list and its focus.
+        songFoldersDirty_ = true;
+    } else {
+        wheel_ = Wheel::Songs;
+        rebuildFolders();
+        activeFolder_ = 0;
+        rebuildSongs();
+        if (sessionType_ == StartType::Blaster) {
+            wheel_ = Wheel::Folder;
+            activeFolder_ = -1;
+            wheelIndex_ = 0;
+        }
+    }
     play(Decide);
     SDL_Log("SDVX session started type=%d credits=%d", static_cast<int>(sessionType_), credits_);
     paymentAcceptedAt_ = now_;
@@ -2276,10 +2478,16 @@ void Cabinet::startSession(const PaymentOffer& offer) {
     resetInput();
 }
 
+double Cabinet::paymentMenuEnd() const {
+    // 18025aa56 leaves the arena payment step after 20 ticks. The payment
+    // frame stays on screen for the following page of the same component.
+    return paymentAcceptedAt_ + (megamix_ && !paymentCanceled_ ? 20 * 1000. / 120
+        : render_.afpDuration("payment", "paseli_credit", "out"));
+}
+
 double Cabinet::paymentModeOutAt() const {
     if (paymentAcceptedAt_ < 0 || paymentCanceled_) return -1;
-    if (paymentReceiptPrice_ == 0)
-        return paymentAcceptedAt_ + render_.afpDuration("payment", "paseli_credit", "out");
+    if (paymentReceiptPrice_ == 0) return paymentMenuEnd();
     if (paymentReceiptOutAt_ < 0) return -1;
     return paymentReceiptOutAt_ + render_.afpDuration("entry_checkin", "win_paseli_green", "out");
 }
@@ -2536,6 +2744,9 @@ void Cabinet::removeSticker() {
 void Cabinet::updateAchievements() {
     constexpr std::array<std::string_view, 10> grades{"s","aaa_plus","aaa","aa_plus","aa","a_plus","a","b","c","d"};
     constexpr std::array achievementLampRank{0, 1, 2, 2, 2, 3, 4, 5};
+    // 1805eb9be counts registered chart bits, not distinct song IDs.
+    int obtained = 0;
+    for (const auto& [id, target] : blasterTargets_) obtained += std::popcount(unsigned(target.obtained));
     for (auto& achievement : achievements_) {
         const auto& metric = achievement.metric;
         int progress = 0;
@@ -2545,6 +2756,7 @@ void Cabinet::updateAchievements() {
         else if (metric == "day_chain") progress = dayChain_;
         else if (metric == "week_chain") progress = weekChain_;
         else if (metric == "parts") progress = int(boardBases_.size() + boardStickers_.size());
+        else if (metric == "blaster") progress = obtained;
         else if (metric == "lamp" || metric == "grade") {
             for (const auto& [key, record] : records_) {
                 if (metric == "lamp") progress += achievementLampRank[lampRank(record.outcome)] >= achievement.parameter;
@@ -2635,7 +2847,7 @@ void Cabinet::openSettings() {
     optionPopup_ = -1;
     settingsLeavingAt_ = -1;
     nextSettingsTab_.reset();
-    playTab_ = settingsReturn_ == Page::Room ? 1 : 0;
+    playTab_ = settingsReturn_ == Page::Room || settingsReturn_ == Page::Matchmake ? 1 : 0;
     settingsTab_ = SettingsTab::General;
     bindTarget_ = -1;
     searchEditing_ = false;
@@ -2683,9 +2895,12 @@ void Cabinet::searchSongs() {
     searchMatches_.clear();
     const auto query = normalizeSearch(searchQuery_);
     if (!query.empty()) {
-        for (int index = 0; index < int(songs_.size()); ++index)
-            if (chartRange(songs_[index], false).second > 0 &&
+        const auto kind = blasterFolder() ? FolderKind::BlasterGate : FolderKind::All;
+        for (int index = 0; index < int(songs_.size()); ++index) {
+            const auto [begin, end] = chartRange(songs_[index], kind);
+            if (begin < end &&
                 songs_[index].searchKey.find(query) != std::string::npos) searchMatches_.push_back(index);
+        }
     }
     searchFocus_ = 0;
 }
@@ -2776,11 +2991,13 @@ void Cabinet::confirm() {
     if (page_ == Page::Crew && roomTab_ == 2 && draftCard_ == appealCard_) return;
     if (page_ == Page::Crew && roomTab_ == 3 && draftStyle_ == boardStyle_ && draftBase_ == boardBase_ && draftStickers_ == placedStickers_) return;
     if (page_ != Page::Pin && page_ != Page::Credit && page_ != Page::Matching && page_ != Page::Caution
+        && page_ != Page::MixFormat && page_ != Page::Matchmake
         && page_ != Page::Saved && page_ != Page::GameEnd
         && page_ != Page::Songs && !(page_ == Page::Summary && activeCourse_))
         play(page_ == Page::Room && RoomPages[roomFocus_] == Page::Caution ? "room_flow/se_05_decide003_high.wav" : Decide);
     switch (page_) {
     case Page::Title: go(Page::Pin); break;
+    case Page::MixFormat: case Page::Matchmake: confirmMegamixMatch(); break;
     case Page::Pin: confirmEntry(); break;
     case Page::Room:
         if (RoomPages[roomFocus_] == Page::Caution) {
@@ -2871,11 +3088,24 @@ void Cabinet::confirm() {
     }
     case Page::Songs:
         songPromptPending_ = false;
+        if (megamix_ && (megamixLevels() || wheel_ == Wheel::Songs)) {
+            confirmMegamix();
+            break;
+        }
         if (wheel_==Wheel::Songs) {
+            if (blasterFolder()) {
+                const auto [begin, end] = chartRange(song(), FolderKind::BlasterGate);
+                if (end - begin == 1) {
+                    play(Decide);
+                    go(Page::Matching);
+                    break;
+                }
+            }
             songConfirm_=true; songConfirmAccept_=false; songOverlayAt_=now_; songOverlayOutAt_=-1;
             resetInput(); play(DifficultyOpen);
         } else {
             const auto folder=songFolders_[wheelIndex_];
+            if (folder.kind == FolderKind::BlasterGate && !blasterRestriction().empty()) return;
             play(Decide);
             if (folder.expandable) {
                 activeFolder_ = -1;
@@ -2894,26 +3124,19 @@ void Cabinet::confirm() {
             go(sessionResults_.empty() ? Page::Saved : Page::Summary);
         } else if (!matchingGo_) {
             matchingGo_ = true;
-            stageOptions_ = options_;
-            stageOptions_.randomSeed = SDL_rand_bits();
-            stageOptions_.trackNumber = track_;
-            stageOptions_.practiceUntil = practiceUntil_;
-            stageOptions_.autoRetry &= sessionType_ == StartType::Premium;
-            if (activeCourse_) {
-                stageOptions_.courseTracks = static_cast<int>(courses_[*activeCourse_].tracks.size());
-                // 1805f65f0 supplies the previous result's unrounded rate to 1804b3750.
-                stageOptions_.permissiveRate = track_ == 1 ? 1 : sessionResults_.back().result.gauge;
-                stageOptions_.excessive = stageOptions_.ultra = stageOptions_.ars =
-                    stageOptions_.sCritical = stageOptions_.autoPlay = false;
-            }
-            if (sessionType_ == StartType::Light) {
-                stageOptions_.ultra = stageOptions_.ars = stageOptions_.sCritical = stageOptions_.exScore = false;
-            }
             play("flow/se_01_short002_matching_ok.wav", .9f);
             go(Page::Stage);
         }
         break;
     case Page::Result:
+        if (blasterUnlock_ && blasterUnlock_->opened >= 0) {
+            if (blasterUnlock_->closing < 0 &&
+                now_ - blasterUnlock_->opened >= render_.afpDuration("blaster", "win_music_unlock", "in")) {
+                blasterUnlock_->closing = now_;
+                play(EntryCloseLow);
+            }
+            return;
+        }
         if (resultVoicePending()) {
             if (navigator_.celebratingResult()) {
                 if (!forceDone_) startResultForce();
@@ -2930,6 +3153,7 @@ void Cabinet::confirm() {
             navigator_.play(NavigatorCue::Silent, selectedCrew_, now_);
             return;
         }
+        if (blasterUnlock_) return;
         if (activeCourse_) {
             if (lower(result_.outcome) == "crash" || track_ == static_cast<int>(courses_[*activeCourse_].tracks.size())) {
                 go(Page::Summary);
@@ -2937,9 +3161,9 @@ void Cabinet::confirm() {
                 ++track_;
                 go(Page::Matching);
             }
-        // 180354dc0 checks the last result after the normal track quota.
-        } else if (sessionType_ == StartType::Standard && track_ == 3 &&
-                   !result_.autoPlay && lampRank(result_.outcome) >= lampRank("comp")) {
+        // 180354e46 grants BLASTER its EX TRACK before checking the last lamp.
+        } else if (track_ == 3 && (sessionType_ == StartType::Blaster ||
+                   (sessionType_ == StartType::Standard && !result_.autoPlay && lampRank(result_.outcome) >= lampRank("comp")))) {
             ++track_;
             go(Page::Songs, true);
         } else if (practiceExpired() || (sessionType_ != StartType::Premium && track_ >= 3)
@@ -3029,11 +3253,12 @@ void Cabinet::confirm() {
         if (playTab_ == 2) {
             searchEditing_ = false;
             searchComposition_.clear();
-            if (searchMatches_.empty() || activeCourse_) break;
+            if (searchMatches_.empty() || activeCourse_ || (megamix_ && settingsReturn_ == Page::Matching)) break;
             const int selected = searchMatches_[searchFocus_];
             if (settingsReturn_ == Page::Songs && selected != visibleSongs_[songIndex_]) audio_.stopPreview();
+            const auto kind = blasterFolder() ? FolderKind::BlasterGate : FolderKind::All;
             rebuildFolders();
-            activeFolder_ = folderIndex(FolderKind::All);
+            activeFolder_ = folderIndex(kind);
             wheel_ = Wheel::Songs;
             rebuildSongs();
             songIndex_ = int(std::ranges::find(visibleSongs_, selected) - visibleSongs_.begin());
@@ -3065,9 +3290,13 @@ void Cabinet::confirm() {
 void Cabinet::back() {
     if (page_ == Page::Songs) songPromptPending_ = false;
     if (page_==Page::Songs && (sortOpen_ || songConfirm_)) { closeSongOverlay(false); return; }
+    if (page_ == Page::Songs && megamixLevels()) { backMegamix(); return; }
     if (cardFilterOpen_) { cardFilterOpen_ = false; return; }
     switch (page_) {
-    case Page::Title: case Page::Stage: case Page::Saved: case Page::GameEnd: return;
+    case Page::Title: case Page::Stage: case Page::Saved: case Page::GameEnd: case Page::MixFormat: return;
+    case Page::Matchmake:
+        if (megamix_->match.pad) toggleMatchPad();
+        return;
     case Page::Pin:
         if (entryNext_) break;
         if (pinVerification_) {
@@ -3144,6 +3373,11 @@ void Cabinet::rotate(int side, int steps) {
     if (!steps) return;
     if (page_ == Page::Songs) songPromptPending_ = false;
     if (page_==Page::Songs && songOverlayOutAt_>=0) return;
+    if (page_ == Page::Songs && megamix_ && !sortOpen_ &&
+        (megamixLevels() || (side == 1 && held_[FXL] && !megamix_->own.empty()))) {
+        moveMegamix(side, steps);
+        return;
+    }
     if (page_==Page::Songs && sortOpen_) {
         if (side != 1) return;
         const int next=std::clamp(sortFocus_+steps,0,int(SongSorts.size())-1);
@@ -3151,7 +3385,7 @@ void Cabinet::rotate(int side, int steps) {
         return;
     }
     if (page_==Page::Songs && songConfirm_) {
-        const auto [begin, end] = chartRange(song(), exChallengeFolder());
+        const auto [begin, end] = chartRange(song(), activeFolderKind());
         const int next=std::clamp(chartIndex_+steps,begin,end-1);
         if (next!=chartIndex_) { chartIndex_=next; play("menu/audio/cursor/se_04_cursor003_difficulty.wav"); }
         return;
@@ -3244,6 +3478,16 @@ void Cabinet::rotate(int side, int steps) {
         }
         return;
     case Page::Mode: modeIndex_ = wrap(modeIndex_ + steps, ModeCount); break;
+    case Page::MixFormat: {
+        auto& m = megamix_->match;
+        if (m.phase != MegamixMatch::Phase::Format || m.local == (steps > 0)
+            || now_ - m.since < render_.afpDuration("megamix/match", "page_arena", "in")
+                              + render_.afpDuration("megamix/match", "cursor_02", "in")) return;
+        m.local = steps > 0;
+        m.cursorAt = now_;
+        play("menu/audio/cursor/se_04_cursor001_modeselect.wav", 1);
+        return;
+    }
     case Page::Skill: {
         if (now_ - entered_ < skillReadyMs_) return;
         // 180551d69 / 180551eaf: course and level both stop at their respective ends.
@@ -3269,7 +3513,7 @@ void Cabinet::rotate(int side, int steps) {
     case Page::Songs:
         if (side==0 && wheel_==Wheel::Songs) {
             if (visibleCharts_[songIndex_] < 0) {
-                const auto [begin, end] = chartRange(song(), exChallengeFolder());
+                const auto [begin, end] = chartRange(song(), activeFolderKind());
                 chartIndex_ = std::clamp(chartIndex_ + steps, begin, end - 1);
                 if (!exChallengeFolder()) {
                     preferredChart_ = chartIndex_;
@@ -3476,6 +3720,7 @@ void Cabinet::input(const GameInput& input) {
         return;
     }
     if (!displayReady_ || (page_==Page::Songs && songOverlayOutAt_>=0) || (page_ == Page::Pin && entryNext_)
+        || (page_ == Page::Songs && megamixLevels() && megamix_->leaving >= 0)
         || (page_ == Page::Credit && paymentAcceptedAt_ >= 0 && (paymentReceiptAt_ < 0 || paymentReceiptOutAt_ >= 0))
         || transition_ || roomDepartureAt_ >= 0 || page_ == Page::Stage || (page_ == Page::Exit && exitDecidedAt_ > 0)
         || (page_ == Page::Settings && (settingsLeavingAt_ >= 0 || now_ - entered_ < settingsDuration("in")))
@@ -3573,12 +3818,25 @@ void Cabinet::input(const GameInput& input) {
             for (int side = 0; side < 2; ++side)
                 calibration_[side] = std::clamp(calibration_[side] + movement[side], -360.f, 360.f);
         }
+        int formatStep = 0;
         for (int side = 0; side < 2; ++side) {
             knobRemainder_[side] += movement[side];
             int steps = static_cast<int>(knobRemainder_[side] / 20);
             knobRemainder_[side] -= steps * 20.f;
+            if (page_ == Page::MixFormat) {
+                formatStep += (steps > 0) - (steps < 0);
+                continue;
+            }
+            if (page_ == Page::Songs && megamixLevels()) {
+                // 18027e6ee / 18027e82d. Physical reports accelerate row
+                // travel, while one report changes at most one difficulty.
+                if (side == 0) steps = (steps > 0) - (steps < 0);
+                else if (std::abs(steps) >= 4) steps *= 2;
+                else if (std::abs(steps) >= 2) steps = steps * 3 / 2;
+            }
             rotate(side, steps);
         }
+        if (formatStep) rotate(1, formatStep);
         return;
     }
     if (input.type == Type::TouchDown) {
@@ -3587,6 +3845,11 @@ void Cabinet::input(const GameInput& input) {
             dragAnchor_ = touchStart_ = {input.x, input.y};
             touchDownAt_ = now_;
             dragged_ = false;
+            if (page_ == Page::Matchmake && landscape()) {
+                auto* target = menuTarget(input.x, input.y);
+                megamix_->match.pressedDigit = target && target->GetAttribute<std::string>("data-action", "") == "mix-digit"
+                    ? target->GetAttribute<int>("data-value", -2) : -2;
+            }
             if (page_ == Page::Settings) {
                 auto* target = menuTarget(input.x, input.y);
                 if (target && target->GetAttribute<std::string>("data-action", "") == "gauge")
@@ -3632,6 +3895,29 @@ void Cabinet::input(const GameInput& input) {
                     }
                 }
                 if (stickerFits(moved, draftStickers_, activeSticker_)) sticker = moved;
+                return;
+            }
+            if (page_ == Page::Songs && megamixLevels()) {
+                const float dx = input.x - dragAnchor_.x, dy = input.y - dragAnchor_.y;
+                // Drag an owned jacket to exchange two picks.
+                if (!megamix_->choosingRival() && touchStart_.y >= 632 && touchStart_.y < 856) {
+                    const auto column = [](float x) { return std::clamp(int((x-19) / 208), 0, 4); };
+                    const int from = column(dragAnchor_.x), to = column(input.x);
+                    if (from != to) {
+                        megamix_->focus = from;
+                        moveMegamix(1, to-from, true);
+                        dragAnchor_ = {input.x, input.y};
+                        dragged_ = true;
+                    }
+                    return;
+                }
+                const bool row = std::abs(dy) > std::abs(dx);
+                const int steps = int(row ? dy / 63 : dx / 100);
+                if (steps) {
+                    rotate(row ? 1 : 0, steps);
+                    dragAnchor_ = {input.x, input.y};
+                    dragged_ = true;
+                }
                 return;
             }
             if (page_==Page::Songs) {
@@ -3738,12 +4024,14 @@ void Cabinet::input(const GameInput& input) {
         return;
     }
     if (down && !input.repeat) {
-        if (input.button < 0 && page_ == Page::Pin && entryStep_ == EntryStep::Pin) {
+        if (input.button < 0 && ((page_ == Page::Pin && entryStep_ == EntryStep::Pin)
+            || (page_ == Page::Matchmake && megamix_->match.phase == MegamixMatch::Phase::RoomCode))) {
             int digit = -1;
             if (key >= SDL_SCANCODE_1 && key <= SDL_SCANCODE_9) digit = key - SDL_SCANCODE_1 + 1;
             else if (key >= SDL_SCANCODE_KP_1 && key <= SDL_SCANCODE_KP_9) digit = key - SDL_SCANCODE_KP_1 + 1;
             else if (key == SDL_SCANCODE_0 || key == SDL_SCANCODE_KP_0) digit = 0;
             if (digit >= 0 || key == SDL_SCANCODE_BACKSPACE) {
+                if (page_ == Page::Matchmake) { matchDigit(digit); return; }
                 constexpr std::array digitKeys{9, 6, 7, 8, 3, 4, 5, 0, 1, 2};
                 enterPinKey(digit < 0 ? 11 : digitKeys[digit]);
                 return;
@@ -3776,7 +4064,8 @@ void Cabinet::input(const GameInput& input) {
         if (button == Subscreen) {
             if (down && !wasHeld && !input.repeat) {
                 if (page_ == Page::Room || page_ == Page::Matching ||
-                    (page_ == Page::Songs && !songConfirm_ && !sortOpen_)) openSettings();
+                    (page_ == Page::Songs && !megamixLevels() && !songConfirm_ && !sortOpen_)) openSettings();
+                else if (page_ == Page::Matchmake) toggleMatchPad();
                 else if (page_ == Page::Settings) back();
             }
             return;
@@ -3793,7 +4082,10 @@ void Cabinet::input(const GameInput& input) {
         if (button == FXL || button == FXR) {
             if (down && !wasHeld && held_[FXL] && held_[FXR]) {
                 fxCombined_ = true;
-                if (page_==Page::Songs && songConfirm_) closeSongOverlay(false);
+                if (page_ == Page::Songs && megamixLevels()) {
+                    if (megamix_->canReturnToSongs()) backMegamix();
+                }
+                else if (page_==Page::Songs && songConfirm_) closeSongOverlay(false);
                 else if (page_ == Page::Songs && !sortOpen_) openSettings();
                 else if (page_ == Page::Matching) openSettings();
                 else if (page_ == Page::Room) enter(Page::Crew);
@@ -3804,7 +4096,7 @@ void Cabinet::input(const GameInput& input) {
             if (!down && wasHeld && !held_[FXL] && !held_[FXR]) {
                 if (!fxCombined_) {
                     if (page_ == Page::Songs) {
-                        if (!songConfirm_ && (!sortOpen_ || button == FXR))
+                        if (!megamixLevels() && !songConfirm_ && (!sortOpen_ || button == FXR))
                             toggleWheel(button == FXL ? Wheel::Folder : Wheel::Sort);
                     }
                     else if (page_ == Page::Settings) rotate(0, button == FXL ? -1 : 1);

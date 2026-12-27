@@ -5,6 +5,7 @@
 #include "app.h"
 #include "cabinet_rewards.h"
 #include "cabinet_navigator.h"
+#include "megamix_battle.h"
 #include "stage.h"
 #include <algorithm>
 #include <map>
@@ -22,13 +23,13 @@ public:
     void preload();
     void input(const GameInput& input);
     std::optional<Selection> takeSelection();
-    const Selection* stagePreparation() const;
+    const Selection* stagePreparation();
     bool stageTransition() const;
     bool matchingDeparture() const { return transition_ && transition_->kind == TransitionKind::MatchingOut; }
     bool stageDepartureComplete(double nowMs) const;
     bool stageClosing(double nowMs) const;
     void stageLoaded(double nowMs);
-    void drawStageShutter(double nowMs);
+    void drawStageShutter(double nowMs, bool subscreen = false);
     const PlayOptions& options() const { return stageOptions_; }
     PlayerCard playerCard(bool draft = false) const;
     int bestScore(const Selection& track) const { return record(track).score; }
@@ -39,7 +40,10 @@ public:
     int mappedControllerButton(int key) const;
     void setControllerMode(ControllerMode mode) { controllerMode_ = mode; calibration_.fill(0); resetInput(); }
     float rotaryDelta(int side, float dx, float dy) const;
-    bool landscape() const { return page_ == Page::Crew || (page_ == Page::Settings && !lanePreview_); }
+    bool landscape() const {
+        return page_ == Page::Crew || (page_ == Page::Settings && !lanePreview_) ||
+               (page_ == Page::Matchmake && megamix_->match.pad && !transition_);
+    }
     void setDisplayReady(bool ready, double now);
     void releaseGraphics();
     void restoreGraphics();
@@ -50,6 +54,11 @@ public:
 private:
     static constexpr auto Cursor = "crew/cursor.wav";
     static constexpr auto Decide = "menu/audio/se_05_decide002_medium.wav";
+    static constexpr auto EntryOpenHigh = "entry_original/audio/se_02_in002_entry_high.wav";
+    static constexpr auto EntryCloseHigh = "entry_original/audio/se_03_out002_entry_high.wav";
+    static constexpr auto PinInput = "entry_original/audio/s12_card_entry_num_input.wav";
+    // 18064a400 applies the 2DX sample's attenuation before mixing.
+    static constexpr float twoDxGain(int attenuation) { return (128 - attenuation) / 127.f; }
     static constexpr std::string_view StartupWarning = "startup/warning_j.png";
     static constexpr std::string_view StartupKonami = "startup/konami_red50.png";
     static constexpr std::string_view StartupAmusement = "startup/e-amu.png";
@@ -74,7 +83,7 @@ private:
 
     enum class Page {
         Title, Pin, Room, Generator, Valkyrie, Crew, Caution, Mode, Credit, Skill, Songs,
-        Matching, Stage, Result, Summary, Exit, Saved, GameEnd, Settings
+        Matching, Stage, Result, Summary, Exit, Saved, GameEnd, Settings, MixFormat, Matchmake
     };
     static constexpr std::array RoomPages{Page::Generator, Page::Caution, Page::Valkyrie};
     static constexpr std::array AchievementFolders{24,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,25,26,27};
@@ -84,12 +93,13 @@ private:
     static constexpr std::array<std::string_view, 12> PinKeys{"7", "8", "9", "4", "5", "6", "1", "2", "3", "0", "00", "←"};
     static constexpr std::string_view ModeLetters = "efgabdhi";
     static constexpr int ModeCount = ModeLetters.size();
-    static constexpr int NormalMode = 3, PremiumMode = 2, SkillMode = 1, DefaultPaseli = 114514;
+    static constexpr int BlasterMode = 0, SkillMode = 1, PremiumMode = 2, NormalMode = 3, MegamixMode = 5, DefaultPaseli = 114514;
     static constexpr double PinTime = 20000, ModeTime = 60000, RoomTime = 90000, SongTime = 60000, ResultTime = 30000, SummaryTime = 12000, ContinueTime = 10000;
     static constexpr double SkillTitleTime = 40000;
+    double songTime() const { return megamix_ ? megamix_->limit : SongTime; }
     static constexpr double ResultGradeAt = 300;
     static constexpr double SkillBonusWait = 500000.0 / 120, SkillBonusResultWait = 1500000.0 / 120;
-    enum class StartType { Light, Standard, Premium, Skill };
+    enum class StartType { Light, Standard, Premium, Skill, Blaster, Megamix };
     enum class PinPhase { Create, Repeat, Verify };
     enum class EntryStep { CardRead, Registration, Transfer, Terms, Pin, Code, Name, Loading, Profile, PaymentCheck, PaymentNotice, ModeSelect };
     static constexpr std::string_view NameCharacters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 !?#$&*.-";
@@ -98,7 +108,7 @@ private:
         All, Kana, Level, LevelAll, LevelExact, Grades, Grade, NearGrades, NearGrade,
         Lamps, Lamp, Genres, Genre, Contests, Contest, Versions, Version, Dates, Date,
         SkillLevels, SkillLevel, Volforce, ForcePotential, EffectRadar, EffectAxis,
-        PlayerRadar, PlayerAxis, Played, Favorites, ExChallenge, Beginner
+        PlayerRadar, PlayerAxis, Played, Favorites, BlasterGate, ExChallenge, Beginner, MixSlot
     };
     struct SongFolder {
         FolderKind kind;
@@ -164,12 +174,22 @@ private:
         int date = 0, genre = 0, kana = 10;
         std::vector<int> contests;
         bool beginner = false;
+        int megamixCharts = 0;
     };
     struct Record {
         int score = 0;
         std::string grade, outcome;
         int force = 0;
         std::array<int, 6> radar{};
+    };
+    struct BlasterTarget {
+        int mask, limit;
+        int plays = 0, obtained = 0;
+    };
+    struct BlasterUnlock {
+        int mask;
+        double opened = -1, closing = -1;
+        bool artReady = false;
     };
     struct AppealCard {
         int id;
@@ -228,6 +248,30 @@ private:
         Selection selection;
         Result result;
     };
+    struct MegamixMatch {
+        enum class Phase { Format, Decide, LeaveFormat, RoomCode, CloseCode, Search, Fill, Paired, Draw, Reveal, Close };
+        Phase phase = Phase::Format;
+        bool local = false, pad = false, labelsReady = false, modeOut = false;
+        double since = 0, deadline = 0, fullAt = -1, padAt = 0, searchAt = -1, joinedAt = -1;
+        int cursorY = 652, pressedDigit = -2;
+        double cursorAt = 0;
+        std::string digits;
+    };
+    struct MegamixSelection {
+        MegamixMatch match;
+        enum class Step { Songs, OwnLevels, RivalLevels };
+        Step step = Step::Songs;
+        std::vector<MegamixCandidate> candidates, own, rival;
+        uint32_t seed = 1;
+        bool first = true, labelsReady = false;
+        int focus = 0, edge = 0, rivalEdge = 0;
+        double entered = 0, leaving = -1, limit = 120000; // 180503e66, mode 7
+        Selection stage;
+        bool choosingLevels() const { return step != Step::Songs; }
+        bool choosingRival() const { return step == Step::RivalLevels; }
+        bool canReturnToSongs() const { return step == Step::OwnLevels && limit != 10000; }
+        auto& deck() { return choosingRival() ? rival : own; }
+    };
     enum class TransitionKind { Shutter, TrackIntro, TrackEntry, NextArea, MatchingOut };
     enum class TransitionPhase { Covering, WaitingForStage, Opening };
     struct Transition {
@@ -245,6 +289,25 @@ private:
 
     const Song& song() const { return songs_[visibleSongs_[songIndex_]]; }
     const Chart& chart() const;
+    const Selection& stageTrack() const {
+        return megamix_ && megamix_->stage.megamix ? megamix_->stage : chart().track;
+    }
+    bool megamixLevels() const { return megamix_ && megamix_->choosingLevels(); }
+    bool prepareMegamix();
+    void confirmMegamix(bool timeout = false);
+    void backMegamix();
+    void moveMegamix(int side, int steps, bool dragCard = false);
+    void changeMegamixStep(MegamixSelection::Step);
+    void launchMegamix();
+    void drawMegamixSelection();
+    void setMatchPhase(MegamixMatch::Phase phase);
+    void updateMegamixMatch();
+    void confirmMegamixMatch(bool timeout = false);
+    void matchDigit(int digit);
+    void toggleMatchPad();
+    void drawMegamixFormat();
+    void drawMegamixMatch();
+    void drawMegamixResult(double elapsed);
     const Record& record(const Selection&) const;
     int totalForce() const;
     void rebuildSongs();
@@ -256,11 +319,17 @@ private:
     static bool folderChartRows(FolderKind);
     std::vector<std::pair<std::string_view, int>> topForceCharts() const;
     static std::array<int, 6> playerRadar(const Chart&, int score, int exScore, int maxExScore);
-    std::pair<int, int> chartRange(const Song&, bool challenge) const;
-    bool exTrack() const { return sessionType_ == StartType::Standard && track_ == 4; }
-    bool exChallengeFolder() const {
-        return activeFolder_ >= 0 && songFolders_[activeFolder_].kind == FolderKind::ExChallenge;
+    std::pair<int, int> chartRange(const Song&, FolderKind kind = FolderKind::All) const;
+    bool exTrack() const {
+        return track_ == 4 && (sessionType_ == StartType::Standard || sessionType_ == StartType::Blaster);
     }
+    FolderKind activeFolderKind() const {
+        return activeFolder_ < 0 ? FolderKind::All : songFolders_[activeFolder_].kind;
+    }
+    bool exChallengeFolder() const { return activeFolderKind() == FolderKind::ExChallenge; }
+    bool blasterFolder() const { return activeFolderKind() == FolderKind::BlasterGate; }
+    bool showsBlasterEnergy() const { return sessionType_ == StartType::Standard || sessionType_ == StartType::Premium; }
+    std::string_view blasterRestriction() const;
     void moveSongList(int steps);
     void startSongSelectionAudio();
     void closeSongOverlay(bool accept);
@@ -296,6 +365,7 @@ private:
     void startSession(const PaymentOffer& offer);
     void prepareSkillSelection();
     double paymentModeOutAt() const;
+    double paymentMenuEnd() const;
     const SkillRecord& skillRecord(const Course& course) const;
     int skillFrame(int level) const;
     void finishSkillCourse();
@@ -361,6 +431,7 @@ private:
     void drawNextArea(double elapsed, bool leaving);
     void drawResult(double elapsed);
     void drawBlasterGauge(int energy, double elapsed, bool result);
+    void drawBlasterUnlock();
     void drawSummary(double elapsed);
     void drawSkillTitleChange();
     void drawSkillBonus();
@@ -437,6 +508,9 @@ private:
     bool blasterPassActive_ = true;
     int64_t blasterPassLimitDate_ = 0, blasterPassUntil_ = 0;
     int blasterEnergy_ = 0;
+    std::map<int, BlasterTarget> blasterTargets_;
+    std::optional<BlasterUnlock> blasterUnlock_;
+    std::string_view blasterMaskText_;
     std::array<int, 6> exChallengeUnlocks_{};
     int64_t lastPlayDay_ = -1, lastPlayWeek_ = -1;
     double achievementPopupAt_ = -1;
@@ -457,6 +531,7 @@ private:
     double songOverlayAt_ = 0, songOverlayOutAt_ = -1;
     std::unordered_map<std::string, Record> records_;
     std::vector<SessionTrack> sessionResults_;
+    std::optional<MegamixSelection> megamix_;
     Result result_;
     int previousBest_ = 0, resultBlasterBefore_ = 0, quickRetries_ = 0;
     bool resultRecordArtReady_ = false;

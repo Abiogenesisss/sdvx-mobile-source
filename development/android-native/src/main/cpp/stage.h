@@ -1,6 +1,7 @@
 #pragma once
 
 #include "app.h"
+#include "stage_chart.h"
 
 namespace sdvx {
 
@@ -18,15 +19,24 @@ struct LanePreview {
 class Stage {
 public:
     struct SongData;
+    struct Preparation {
+        std::shared_ptr<const SongData> song;
+        PlayOptions options;
+        std::unique_ptr<StageChart> chart;
+    };
     static std::shared_ptr<const SongData> prepareSong(const Selection& selection);
+    static Preparation prepareTrack(const Selection&, PlayOptions, std::shared_ptr<const SongData> song);
     static void queueGraphics(Render& render, const Selection& selection);
     static void queuePreparedImages(Render& render, const SongData& song);
     Stage(Render& render, Audio& audio, Selection selection, PlayOptions options, PlayerCard player,
-          int previousBest, std::shared_ptr<const SongData> song, bool deferTextures = false);
+          int previousBest, std::shared_ptr<const SongData> song, bool deferTextures = false,
+          std::unique_ptr<StageChart> chart = {});
     ~Stage();
     void update(double nowMs);
     void draw(double nowMs);
-    bool prepareGraphics();
+    bool applyPreparedOptions(PlayOptions, std::unique_ptr<StageChart> chart = {});
+    bool prepareGraphics(bool takeMusic = true);
+    bool landscape() const;
     struct InputClock { double applicationMs, musicMs; };
     InputClock inputClock() const;
     void input(const GameInput& event, InputClock clock);
