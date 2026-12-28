@@ -79,4 +79,19 @@ Android 端在双方曲单确认、开始 NEXT AREA 时准备本局片段、判�
 python -B .\tools\test_stage_audio.py --cxx cl
 ```
 
-也可以指定 `--cxx clang++` 或 `--cxx g++`。如果不使用 Windows 工具链中的 nlohmann/json，可用 `--json-include` 指定包含 `nlohmann/json.hpp` 的目录。测试只编译音效处理代码，使用合成音频和谱面，不需要 HDD、Android SDK 或 APK。
+也可以指定 `--cxx clang++` 或 `--cxx g++`。如果不使用 Windows 工具链中的 nlohmann/json，可用 `--json-include` 指定包含 `nlohmann/json.hpp` 的目录。测试只编译备谱、判定和 DSP 代码，使用合成音频和谱面，无需 HDD、Android SDK 或 APK。
+
+## 原生代码目录
+
+Android 入口在 [cpp/platform/main.cpp](../development/android-native/src/main/cpp/platform/main.cpp)。下表路径相对于 [src/main/cpp](../development/android-native/src/main/cpp)。新增实现文件时，在同目录的 `CMakeLists.txt` 里登记。
+
+| 要改的内容 | 位置 |
+| --- | --- |
+| 登录、选曲、支付和场次切换 | `cabinet/` 下的 `entry_room.cpp`、`songs.cpp`、`session.cpp`。档案在 `profile.cpp`，成绩和段位在 `results.cpp`。 |
+| 菜单画面和交互 | `cabinet/views/` 绘制页面，`cabinet/ui.cpp` 处理控件，`input.cpp` 和 `actions.cpp` 分别处理输入和业务动作。 |
+| 两种离线对战 | `battle/matching.cpp` 和 `battle/score.cpp` 提供共用匹配和 CPU 计分。模式专属逻辑在 `battle/arena/` 和 `battle/megamix/`。 |
+| 谱面、判定和 FX | `chart/` 负责 VOX、备谱和实时判定，`audio/chart_dsp.cpp` 处理音频块，`audio/audio.cpp` 管理 BASS 播放。 |
+| 打歌画面和演出 | `stage/prepare.cpp` 准备资源，`stage/stage.cpp` 更新时钟和输入，`playfield.cpp` 绘制轨道和手台，`presentation.cpp` 管理图层顺序与 HUD，`scene.cpp` 负责背景。 |
+| 领航员与底层支持 | `crew/` 负责角色和语音调度，`graphics/` 负责 GLES、AFP 和共用控件，`assets/` 读取资源归档，`platform/` 接入 Android 和 SDL。 |
+
+菜单和舞台通过 [game.h](../development/android-native/src/main/cpp/game.h) 中的 `Selection`、`PlayOptions` 和 `Result` 交接。两种对战共用舞台的输入、判定和光效。构建工具把本地生成的舞台注册表与登录公告写入 `cpp/generated/`，这些数据不随源码提交。

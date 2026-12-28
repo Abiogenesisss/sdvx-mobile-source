@@ -24,8 +24,10 @@
 !/development/android-native/src/main/AndroidManifest.xml
 !/development/android-native/src/main/cpp/
 !/development/android-native/src/main/cpp/CMakeLists.txt
-!/development/android-native/src/main/cpp/*.cpp
-!/development/android-native/src/main/cpp/*.h
+!/development/android-native/src/main/cpp/**/
+!/development/android-native/src/main/cpp/**/*.cpp
+!/development/android-native/src/main/cpp/**/*.h
+/development/android-native/src/main/cpp/generated/
 !/development/android-native/src/main/java/
 !/development/android-native/src/main/java/local/
 !/development/android-native/src/main/java/local/sdvx/

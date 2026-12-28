@@ -1,5 +1,5 @@
 // Synthetic host test; no game assets, SDL or audio device.
-#include "stage_chart.h"
+#include "chart/stage_chart.h"
 #include <nlohmann/json.hpp>
 
 #include <algorithm>

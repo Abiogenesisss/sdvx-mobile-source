@@ -40,10 +40,15 @@ def main():
     with tempfile.TemporaryDirectory(prefix="sdvx-stage-audio-") as tmp:
         binary = str(Path(tmp) / ("stage-audio.exe" if os.name == "nt" else "stage-audio"))
         # Use relative filenames so a Windows compiler need not open the checkout's
-        # Unicode path directly. Copy only the three inputs; preserve their bytes.
-        for src in (tools / "test_stage_audio.cpp", source / "stage_chart.cpp", source / "stage_chart.h"):
-            shutil.copyfile(src, Path(tmp) / src.name)
-        files = ["test_stage_audio.cpp", "stage_chart.cpp"]
+        # Unicode path directly. Preserve the runtime's include paths.
+        files = ["chart/stage_chart.cpp", "chart/judgment.cpp", "audio/chart_dsp.cpp"]
+        for name in [*files, "chart/stage_chart.h"]:
+            dest = Path(tmp) / name
+            dest.parent.mkdir(exist_ok=True)
+            shutil.copyfile(source / name, dest)
+        shutil.copyfile(tools / "test_stage_audio.cpp", Path(tmp) / "test_stage_audio.cpp")
+        files.insert(0, "test_stage_audio.cpp")
+        includes.append(Path("."))
         if Path(compiler).stem.lower() in ("cl", "clang-cl"):
             command = [compiler, "/nologo", "/std:c++20", "/EHsc", "/utf-8",
                        *[f"/I{path}" for path in includes], *files, f"/Fe{binary}"]

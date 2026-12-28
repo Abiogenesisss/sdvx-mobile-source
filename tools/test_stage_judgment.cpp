@@ -1,6 +1,6 @@
 // Host regression using the user's 2026101300 VOX and exported judgment tables.
-#include "stage_chart.h"
-#include "stage_vox.h"
+#include "chart/stage_chart.h"
+#include "chart/vox.h"
 
 #include <nlohmann/json.hpp>
 #include <filesystem>

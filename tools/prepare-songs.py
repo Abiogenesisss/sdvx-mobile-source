@@ -66,7 +66,7 @@ def prepare(contents, service=None, song_ids=None):
     run("compile-skill-selector.py",game,*( [service] if service.is_file() else [] ),assets/"skill_selector","--courses-only")
     run("prepare-entry-notice.py","--contents",contents)
     run("extract-stage-registration.py","--root",repo,"--contents",contents,"--output",work/"stage-registration.json",
-        "--runtime-inc",app/"src/main/cpp/stage_registration_2026101300.inc")
+        "--runtime-inc",app/"src/main/cpp/generated/stage_registration_2026101300.inc")
     print("Prepared catalog, bundled charts, arrangement, selection and native registration.")
 
 

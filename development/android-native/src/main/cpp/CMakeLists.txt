@@ -52,10 +52,66 @@ add_library(CubismCore STATIC IMPORTED)
 set_target_properties(CubismCore PROPERTIES IMPORTED_LOCATION "${CUBISM_ROOT}/Core/lib/android/${ANDROID_ABI}/libLive2DCubismCore.a")
 target_link_libraries(Framework PUBLIC CubismCore GLESv3)
 
-file(GLOB STAGE_FILES CONFIGURE_DEPENDS "stage*.cpp")
-file(GLOB CABINET_FILES CONFIGURE_DEPENDS "cabinet*.cpp")
-add_library(main SHARED main.cpp audio.cpp s3v_audio.cpp archive_texture.cpp archive_lz.cpp render.cpp afp.cpp afp_movie.cpp
-    arena.cpp battle_score.cpp megamix_audio.cpp megamix_battle.cpp ${STAGE_FILES} ${CABINET_FILES})
+add_library(main SHARED
+    platform/android.cpp
+    platform/main.cpp
+
+    assets/archive_lz.cpp
+    assets/archive_texture.cpp
+    assets/stage_archive.cpp
+
+    audio/audio.cpp
+    audio/chart_dsp.cpp
+    audio/s3v.cpp
+
+    graphics/afp.cpp
+    graphics/afp_movie.cpp
+    graphics/render.cpp
+    graphics/widgets.cpp
+
+    crew/catalog.cpp
+    crew/model.cpp
+    crew/navigator.cpp
+
+    cabinet/actions.cpp
+    cabinet/cabinet.cpp
+    cabinet/entry_room.cpp
+    cabinet/input.cpp
+    cabinet/profile.cpp
+    cabinet/results.cpp
+    cabinet/session.cpp
+    cabinet/settings.cpp
+    cabinet/songs.cpp
+    cabinet/ui.cpp
+
+    cabinet/views/pages.cpp
+    cabinet/views/results.cpp
+    cabinet/views/room.cpp
+    cabinet/views/songs.cpp
+
+    battle/matching.cpp
+    battle/score.cpp
+
+    battle/arena/menu.cpp
+    battle/arena/rules.cpp
+
+    battle/megamix/audio.cpp
+    battle/megamix/menu.cpp
+    battle/megamix/rules.cpp
+    battle/megamix/stage.cpp
+
+    chart/automation.cpp
+    chart/judgment.cpp
+    chart/stage_chart.cpp
+    chart/vox.cpp
+
+    stage/playfield.cpp
+    stage/prepare.cpp
+    stage/presentation.cpp
+    stage/scene.cpp
+    stage/stage.cpp
+)
+target_include_directories(main PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
 target_compile_features(main PRIVATE cxx_std_20)
 target_compile_options(main PRIVATE -Wall -Wextra -O2)
 target_include_directories(main SYSTEM PRIVATE

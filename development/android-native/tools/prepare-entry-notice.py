@@ -14,6 +14,7 @@ with module.open('rb') as source:
     for offset, length in ranges:
         source.seek(offset)
         values.append(json.dumps(source.read(length).decode('cp932'), ensure_ascii=False))
-output = app / 'src/main/cpp/entry_notice_2026101300.inc'
+output = app / 'src/main/cpp/generated/entry_notice_2026101300.inc'
+output.parent.mkdir(exist_ok=True)
 output.write_text(',\n'.join(values) + '\n', encoding='utf-8')
 print(output)

@@ -14,8 +14,8 @@ catalog = assets / "songs/library.json"
 missing = []
 if not reference.is_dir():
     missing.append("assets-reference/")
-for path in (catalog, app / "src/main/cpp/stage_registration_2026101300.inc",
-             app / "src/main/cpp/entry_notice_2026101300.inc",
+for path in (catalog, app / "src/main/cpp/generated/stage_registration_2026101300.inc",
+             app / "src/main/cpp/generated/entry_notice_2026101300.inc",
              *(app / "src/main/res/drawable-xxxhdpi" / name for name in
                ("ic_launcher_background.png", "ic_launcher_foreground.png"))):
     if not path.is_file() or not path.stat().st_size:

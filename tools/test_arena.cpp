@@ -1,6 +1,6 @@
 // Host-only checks for the four-seat battle. No game assets or Android SDK required.
-#include "arena.h"
-#include "stage_chart.h"
+#include "battle/arena/rules.h"
+#include "chart/stage_chart.h"
 
 #include <algorithm>
 #include <iostream>
