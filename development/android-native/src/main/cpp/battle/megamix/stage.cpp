@@ -135,8 +135,10 @@ void MegamixStage::prepare(Render& render, Audio& audio, const PlayerCard& playe
     }
     for (int digit = 0; digit < 10; ++digit) {
         const auto suffix = std::to_string(digit) + ".png";
-        image("megamix/hud/num_mmscore_" + suffix);
-        image("megamix/hud/num_mmpoint_" + suffix);
+        scoreDigits_[digit] = "megamix/hud/num_mmscore_" + suffix;
+        pointDigits_[digit] = "megamix/hud/num_mmpoint_" + suffix;
+        image(scoreDigits_[digit]);
+        image(pointDigits_[digit]);
     }
     for (const auto* file : {"text_rivalsel", "text_yoursel", "frame_jaket_lrival", "frame_jaket_lyour",
                              "frame_star_red", "gauge_blue", "gauge_red", "score_rivalstar_red",
@@ -147,6 +149,14 @@ void MegamixStage::prepare(Render& render, Audio& audio, const PlayerCard& playe
     if (const auto& preview = crewInfo(player.crew).preview; !preview.empty()) image(preview);
     if (!player.appealImage.empty()) image(player.appealImage);
     for (const auto& pick : set_.picks) image(pick.selection.asset(pick.selection.jacket));
+
+    hudBindings_ = {{"left_name", art(0, 776, 246, 48)}, {"right_name", art(255, 776, 246, 48)},
+                    {"left_crew", crewInfo(player.crew).preview}, {"right_crew", "megamix/psd_crew_cpu.png"},
+                    {"left_apica", player.appealImage}, {"right_apica", "subscreen/cards/ap_07_0001.png"},
+                    {"left_force", art(510, 773, 166, 70)}, {"right_force", ""}, {"speed", ""}, {"bpm", ""}};
+    starBindings_ = {{"right_star", "megamix/hud/frame_star_red.png"}};
+    boundScores_.fill(-1);
+    boundStars_.fill(-1);
 }
 
 int MegamixStage::cardCount() const {
@@ -513,32 +523,28 @@ void MegamixStage::drawHud(Render& render, double clock, double age, double bpm,
     const auto text = [&](std::string_view value, float x, float y, float w, float size) {
         render.text(value, x, y, size, White, TextAlign::Center, w, TextFont::Display);
     };
-    Bindings bindings{{"title", art(204, label * 64.f, 420, 26)},
-                      {"level", art(0, label * 64.f, 200, 50)},
-                      {"left_name", art(0, 776, 246, 48)},
-                      {"right_name", art(255, 776, 246, 48)},
-                      {"left_crew", crewInfo(player.crew).preview},
-                      {"right_crew", "megamix/psd_crew_cpu.png"},
-                      {"left_apica", player.appealImage},
-                      {"right_apica", "subscreen/cards/ap_07_0001.png"},
-                      {"left_force", art(510, 773, 166, 70)},
-                      {"right_force", ""},
-                      {"speed", ""},
-                      {"bpm", ""}};
-    Bindings starArt{{"turn", turn}, {"right_star", "megamix/hud/frame_star_red.png"}};
+    auto& bindings = hudBindings_;
+    bindings["title"] = art(204, label * 64.f, 420, 26);
+    bindings["level"] = art(0, label * 64.f, 200, 50);
+    starBindings_["turn"] = turn;
     for (int side = 0; side < 2; ++side) {
         const std::string prefix = side ? "right_" : "left_";
-        int value = int(displayedScores_[side]);
-        for (int d = 0; d < 8; ++d) {
-            auto& number = bindings[prefix + "score_" + std::to_string(d)];
-            number.path = "megamix/hud/num_mmscore_" + std::to_string(value % 10) + ".png";
-            if (d && !value) number.tint = ScoreLeadingZero;
-            value /= 10;
+        if (int value = int(displayedScores_[side]); value != boundScores_[side]) {
+            boundScores_[side] = value;
+            for (int d = 0; d < 8; ++d) {
+                auto& number = bindings[prefix + "score_" + std::to_string(d)];
+                number.path = scoreDigits_[value % 10];
+                number.tint = d && !value ? ScoreLeadingZero : White;
+                value /= 10;
+            }
         }
-        for (int d = 0; d < 2; ++d) {
-            auto& digit = starArt[prefix + std::to_string(d)];
-            digit.path = "megamix/hud/num_mmpoint_" + std::to_string(stars[side] / (d ? 10 : 1) % 10) + ".png";
-            if (d && stars[side] < 10) digit.tint = ScoreLeadingZero;
+        if (stars[side] != boundStars_[side]) {
+            boundStars_[side] = stars[side];
+            for (int d = 0; d < 2; ++d) {
+                auto& digit = starBindings_[prefix + std::to_string(d)];
+                digit.path = pointDigits_[stars[side] / (d ? 10 : 1) % 10];
+                digit.tint = d && stars[side] < 10 ? ScoreLeadingZero : White;
+            }
         }
     }
     const double intro = render.afpDuration(hud, "megamix_main", "megamix_in");
@@ -585,7 +591,7 @@ void MegamixStage::drawHud(Render& render, double clock, double age, double bpm,
     }
     render.afp(hud, "score_mine", "0", 0, false, {0, 0, 1080, 324}, bindings);
     render.afp(hud, "score_rival", "0", 0, false, {0, 0, 1080, 324}, bindings);
-    movie("mm_star", "star_in", "star_loop", age, portrait, starArt);
+    movie("mm_star", "star_in", "star_loop", age, portrait, starBindings_);
 
     const double since = std::max(0., clock - round.startMs);
     const int charge = battle_.gauge(), level = battle_.level();
@@ -647,10 +653,8 @@ void MegamixStage::drawHud(Render& render, double clock, double age, double bpm,
                 const float x = s ? 894.f : 186.f;
                 const int total = stars[s] - (add <= 0 ? delta : 0);
                 if (total >= 10)
-                    render.image("megamix/hud/num_mmpoint_" + std::to_string(total / 10) + ".png",
-                                 {x - 94, 919, 94, 192});
-                render.image("megamix/hud/num_mmpoint_" + std::to_string(total % 10) + ".png",
-                             {total < 10 ? x - 47 : x, 919, 94, 192});
+                    render.image(pointDigits_[total / 10], {x - 94, 919, 94, 192});
+                render.image(pointDigits_[total % 10], {total < 10 ? x - 47 : x, 919, 94, 192});
             }
         }
     }

@@ -64,6 +64,9 @@ private:
     int announcedTurn_ = -1;
     double previousClock_ = 0;
     std::array<float, 2> displayedScores_{};
+    Bindings hudBindings_, starBindings_;
+    std::array<std::string, 10> scoreDigits_, pointDigits_;
+    std::array<int, 2> boundScores_{-1, -1}, boundStars_{-1, -1};
     struct Pace {
         int current = 0, previous = 0;
         double changed = 0;

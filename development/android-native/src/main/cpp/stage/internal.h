@@ -151,7 +151,7 @@ struct Stage::Impl {
     PlayOptions options;
     std::unique_ptr<StageChart> playChart;
     std::shared_ptr<const SongData> song;
-    std::optional<MegamixStage> megamix;
+    std::unique_ptr<MegamixStage> megamix;
     std::string jacket, title;
     PlayerCard player;
     int previousBest = 0;

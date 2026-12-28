@@ -187,7 +187,7 @@ void Stage::queuePreparedImages(Render& render, const SongData& song) {
 }
 
 Stage::Impl::Impl(Render& graphics, Audio& sound, Selection track, PlayOptions settings, PlayerCard profileCard,
-     int best, std::shared_ptr<const SongData> data, bool defer, std::unique_ptr<StageChart> prepared)
+                  int best, std::shared_ptr<const SongData> data, bool defer, std::unique_ptr<StageChart> prepared)
     : render(graphics), audio(sound), selection(std::move(track)), options(settings),
       playChart(prepared ? std::move(prepared) : data->makeChart(options)),
       song(std::move(data)),
@@ -195,7 +195,8 @@ Stage::Impl::Impl(Render& graphics, Audio& sound, Selection track, PlayOptions s
       title(selection.title + " / " + selection.artist),
       player(std::move(profileCard)), previousBest(best),
       deferTextures(defer), scene(render, selection, *song->scene, defer) {
-    if (selection.megamix) megamix.emplace(*selection.megamix, *song->mix, *playChart);
+    if (selection.megamix)
+        megamix = std::make_unique<MegamixStage>(*selection.megamix, *song->mix, *playChart);
     options.speed = std::clamp(options.speed, .5, 12.0);
     options.sCritical |= options.autoPlay;
     hitAt.fill(-1);
