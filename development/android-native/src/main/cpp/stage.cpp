@@ -524,6 +524,7 @@ struct Stage::SongData {
 Stage::Preparation Stage::prepareTrack(const Selection& selection, PlayOptions options, std::shared_ptr<const SongData> song) {
     if (song) return {song, options, song->makeChart(options)};
     auto data = prepareSong(selection);
+    if (data->mix && options.systemVoice) data->mix->prepareVoices(options.crew);
     auto chart = data->makeChart(options);
     if (selection.arena) {
         // Keep the submitted chart for the three AI seats when the human
@@ -1257,7 +1258,7 @@ struct Stage::Impl {
         };
         // Late encounter hits and releases use the same stage residency as the initial effects.
         scene.queueGraphics(chart.cues);
-        if (megamix) megamix->prepare(render, deferTextures);
+        if (megamix) megamix->prepare(render, audio, player, deferTextures);
         movie("stage_ready", "ready", megamix ? "megamix_out" : "matching_out");
         for (const auto& [folder, name, clip] : commonStageMovies) movie(folder, name, clip);
         if (options.exScore && !megamix) movie("hud", "hud_main", "hud_loop_ex");

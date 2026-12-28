@@ -14,12 +14,14 @@ struct MegamixSource {
     MegamixCharts charts;
     MegamixAudio audio;
     std::shared_ptr<const MegamixBlock> intro;
+    std::array<std::shared_ptr<const Audio::Voice>, 4> gearVoices;
+    void prepareVoices(int crew);
 };
 
 class MegamixStage {
 public:
     MegamixStage(const MegamixSet&, const MegamixSource&, const StageChart&);
-    void prepare(Render&, bool defer);
+    void prepare(Render&, Audio&, const PlayerCard&, bool defer);
     bool update(StageChart&, double clock, Audio&, const PlayOptions&);
     bool input(const GameInput&, double clock, Audio&, PlayOptions&);
     void processAudio(StageChart&, float* samples, int frames, int64_t firstFrame);

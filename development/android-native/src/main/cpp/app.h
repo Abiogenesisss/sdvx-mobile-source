@@ -184,6 +184,9 @@ public:
     void stopEffectLoop();
     void setGain(float gain);
     void setNarrationEnabled(bool enabled);
+    struct Voice;
+    static std::shared_ptr<const Voice> prepareVoice(std::string_view path, float gain);
+    void announce(const Voice& voice);
     void announce(std::string_view path, bool interrupt = true);
     void announce(std::string_view path, bool interrupt, float gain);
     void stopNarration();

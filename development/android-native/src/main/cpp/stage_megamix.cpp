@@ -59,14 +59,27 @@ struct MusicLock {
 };
 }
 
+void MegamixSource::prepareVoices(int crew) {
+    constexpr std::array lines{"mm01.wav", "mm02.wav", "mm03.wav", "mm04.wav"};
+    for (size_t i = 0; i < lines.size(); ++i)
+        if (const auto* voice = crewVoice(crew, lines[i]))
+            gearVoices[i] = Audio::prepareVoice(voice->path, voice->gain);
+}
+
 MegamixStage::MegamixStage(const MegamixSet& set, const MegamixSource& source, const StageChart& chart)
     : source_(source), set_(set), timeline_(source.timeline), battle_(set, timeline_, chart),
       dryPcm_(source.intro->pcm.size()) {
     prepareNext();
 }
 
-void MegamixStage::prepare(Render& render, bool defer) {
+void MegamixStage::prepare(Render& render, Audio& audio, const PlayerCard& player, bool defer) {
     atlasReady_ = false;
+    for (const auto* path : {gearSet, gearCancel, newTurn, activated, cardSound, optionSound})
+        audio.prepareSample(path, 1);
+    const auto image = [&](std::string_view path) {
+        if (defer) render.queueImage(path, true);
+        else render.imageSize(path);
+    };
     const auto queue = [&](std::string_view folder, std::string_view movie, std::string_view clip) {
         if (defer)
             render.queueStageAfp(folder, movie, clip);
@@ -82,9 +95,7 @@ void MegamixStage::prepare(Render& render, bool defer) {
     queue(hud, "megamix_main", "megamix_in");
     queue(hud, "lot_turn", "in");
     queue(hud, "lot_turn", "out");
-    const char* turn = set_.playerFirst ? "megamix/hud/text_your_senkou.png" : "megamix/hud/text_your_koukou.png";
-    if (defer) render.queueImage(turn, true);
-    else render.imageSize(turn);
+    image(set_.playerFirst ? "megamix/hud/text_your_senkou.png" : "megamix/hud/text_your_koukou.png");
     queue(hud, "mm_time", "music_start");
     queue(hud, "hud_track_base", "0");
     queue(hud, "score_mine", "0");
@@ -95,16 +106,46 @@ void MegamixStage::prepare(Render& render, bool defer) {
     queue(hud, "mm_star", "star_loop");
     queue(hud, "mm_side", "point_in");
     queue(hud, "ex_gauge", "fill");
+    queue(hud, "set_exgear", "set_in");
+    queue(hud, "set_exgear", "set_loop");
     for (const auto* name :
          {"ef_exg_on_sita", "ef_exg_on_sita_red", "ef_exg_on_sita_both", "ef_exg_on_ue", "ef_exg_on_main"})
-        queue(hud, name, "exg_ef_in");
-    for (const auto& pick : set_.picks) {
-        const auto path = pick.selection.asset(pick.selection.jacket);
-        if (defer)
-            render.queueImage(path, true);
-        else
-            render.imageSize(path);
+        for (const auto* clip : {"exg_ef_in", "exg_ef_loop", "exg_ef_out"}) queue(hud, name, clip);
+    for (const auto* name : {"eg_top_lv_left", "eg_top_lv_right", "sel_rival", "tex_select_your"})
+        for (const auto* clip : {"in", "in_end", "out"}) queue(hud, name, clip);
+    for (const auto* clip : {"jk_in_left", "jk_in_right", "left_loop", "right_loop", "left_to_center",
+                             "right_to_center", "center_out"})
+        queue(hud, "mm_jaket_now", clip);
+    for (const auto* side : {"pace_left_", "pace_right_"})
+        for (const auto* suffix : {"uc", "puc", "spuc"}) queue(hud, std::string(side) + suffix, "in");
+
+    // Cache the display glyphs for BPM, lane speed and signed score difference.
+    render.textWidth("0123456789.", 23, TextFont::Display);
+    render.textWidth("0123456789+-", 27, TextFont::Display);
+    // AFP only knows about its own textures. Keep the replacement art for
+    // both seats resident across turns, including digits absent for many frames.
+    for (int level = 1; level <= 3; ++level) {
+        const auto key = "lv" + std::to_string(level);
+        queue(hud, "gauge_eglv", key + "_loop");
+        image("megamix/hud/f_" + key + ".png");
+        image("megamix/hud/icon_eg_" + key + "_s.png");
+        image("megamix/hud/side_eg_" + key + ".png");
+        image("megamix/hud/side_eg_" + key + "_failed.png");
     }
+    for (int digit = 0; digit < 10; ++digit) {
+        const auto suffix = std::to_string(digit) + ".png";
+        image("megamix/hud/num_mmscore_" + suffix);
+        image("megamix/hud/num_mmpoint_" + suffix);
+    }
+    for (const auto* file : {"text_rivalsel", "text_yoursel", "frame_jaket_lrival", "frame_jaket_lyour",
+                             "frame_star_red", "gauge_blue", "gauge_red", "score_rivalstar_red",
+                             "score_yourstar_blue", "text_next_track_mega", "text_next_you", "text_next_rival"})
+        image("megamix/hud/" + std::string(file) + ".png");
+    image("megamix/psd_crew_cpu.png");
+    image("subscreen/cards/ap_07_0001.png");
+    if (const auto& preview = crewInfo(player.crew).preview; !preview.empty()) image(preview);
+    if (!player.appealImage.empty()) image(player.appealImage);
+    for (const auto& pick : set_.picks) image(pick.selection.asset(pick.selection.jacket));
 }
 
 int MegamixStage::cardCount() const {
@@ -244,11 +285,8 @@ bool MegamixStage::update(StageChart& chart, double clock, Audio& audio, const P
             audio.sfx(newTurn, .501187f * 96 / 127, 1);
         if (current.gear && options.systemVoice) {
             // 180379036: the local player alone owns the activation line.
-            const auto line = current.gear == 1   ? "mm02.wav"
-                              : current.gear == 2 ? "mm03.wav"
-                              : SDL_rand(10) == 9 ? "mm01.wav"
-                                                  : "mm04.wav";
-            if (const auto* voice = crewVoice(options.crew, line)) audio.announce(voice->path, true, voice->gain);
+            const int index = current.gear < 3 ? current.gear : SDL_rand(10) == 9 ? 0 : 3;
+            if (const auto& voice = source_.gearVoices[index]) audio.announce(*voice);
         }
     }
     // Keep the phone in portrait through every bridge unless the player

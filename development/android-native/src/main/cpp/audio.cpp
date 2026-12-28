@@ -19,7 +19,20 @@ std::string readAudio(std::string_view path, bool external = false) {
     if (!bytes.empty() && path.ends_with(".s3v")) return decodeS3vWave(bytes, 0);
     return bytes;
 }
+
+HSAMPLE loadSample(std::string_view path, int simultaneous) {
+    const auto bytes = readAsset(path);
+    if (bytes.empty()) return 0;
+    return BASS_SampleLoad(BASS_FILE_MEM, bytes.data(), 0, bytes.size(), simultaneous, BASS_SAMPLE_OVER_POS);
 }
+}
+
+struct Audio::Voice {
+    std::string path;
+    float gain;
+    HSAMPLE sample = 0;
+    ~Voice() { if (sample) BASS_SampleFree(sample); }
+};
 
 struct Audio::Impl {
     HSTREAM music = 0, preview = 0, effectLoop = 0;
@@ -47,16 +60,11 @@ struct Audio::Impl {
 
     HSAMPLE sample(std::string_view path, int simultaneous) {
         auto [entry, inserted] = samples.try_emplace(std::string(path), 0);
-        if (inserted) {
-            const auto bytes = readAsset(path);
-            if (!bytes.empty())
-                entry->second = BASS_SampleLoad(BASS_FILE_MEM, bytes.data(), 0, bytes.size(), simultaneous, BASS_SAMPLE_OVER_POS);
-        }
+        if (inserted) entry->second = loadSample(path, simultaneous);
         return entry->second;
     }
 
-    HCHANNEL playSample(std::string_view path, float gain, int simultaneous = 8, double offsetMs = 0) {
-        const auto handle = sample(path, simultaneous);
+    HCHANNEL playSample(HSAMPLE handle, float gain, double offsetMs = 0) {
         if (!handle) return 0;
         const HCHANNEL channel = BASS_SampleGetChannel(handle, 0);
         if (!channel) return 0;
@@ -297,7 +305,7 @@ void Audio::setDsp(Dsp process, void* context) {
 }
 
 void Audio::sfx(std::string_view path, float gain, int simultaneous, double offsetMs) {
-    impl_->playSample(path, gain, simultaneous, offsetMs);
+    impl_->playSample(impl_->sample(path, simultaneous), gain, offsetMs);
 }
 
 void Audio::prepareSample(std::string_view path, int simultaneous) {
@@ -325,6 +333,29 @@ void Audio::stopEffectLoop() {
         BASS_StreamFree(impl_->effectLoop);
         impl_->effectLoop = 0;
     }
+}
+
+// Decode short in-game lines on the matching worker. Opening a stream
+// alone would still prime its playback buffer on the first GEAR frame.
+std::shared_ptr<const Audio::Voice> Audio::prepareVoice(std::string_view path, float gain) {
+    auto voice = std::make_shared<Voice>();
+    voice->path = path;
+    voice->gain = gain;
+    voice->sample = loadSample(path, 1);
+    if (!voice->sample) {
+        SDL_LogError(SDL_LOG_CATEGORY_AUDIO, "Could not prepare voice %s", voice->path.c_str());
+        return {};
+    }
+    return voice;
+}
+
+void Audio::announce(const Voice& voice) {
+    if (!impl_->narrationEnabled) return;
+    stopNarration();
+    if (const auto channel = impl_->playSample(voice.sample, voice.gain)) {
+        impl_->narration.push_back(channel);
+        SDL_Log("SDVX Voice %s", voice.path.c_str());
+    } else SDL_LogError(SDL_LOG_CATEGORY_AUDIO, "Could not play voice %s", voice.path.c_str());
 }
 
 void Audio::announce(std::string_view path, bool interrupt) {
