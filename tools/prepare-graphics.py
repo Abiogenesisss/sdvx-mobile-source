@@ -53,6 +53,7 @@ def cabinet(data, common, override):
     run("compile-result-original", data, override)
     run("compile-result-rewards", data, override, data)
     run("prepare-megamix-ui", ver07, override)
+    run("prepare-arena-ui", ver07, override)
     run("compile-generator-interaction", graphics, override / "generator_vii")
     run("compile-room-assets", graphics, override)
     cabinet_art(graphics, common, override)

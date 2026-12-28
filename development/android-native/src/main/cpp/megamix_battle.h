@@ -1,6 +1,7 @@
 #pragma once
 
 #include "megamix_audio.h"
+#include "battle_score.h"
 
 #include <nlohmann/json_fwd.hpp>
 #include <random>
@@ -65,10 +66,6 @@ public:
     const MegamixResult& result() const { return result_; }
 
 private:
-    struct Points {
-        int halfHits = 0, ex = 0, pace = 2;
-        void add(bool chip, int judgment);
-    };
     struct Round {
         double startMs, endMs;
         int chips, sustained;
@@ -85,11 +82,10 @@ private:
     float gauge_ = 0, multiplier_ = 1;
     std::array<int, 4> history_{9'500'000};
     int historySize_ = 1;
-    std::mt19937 random_, assignments_;
-    std::array<int, 4> chipPool_{}; // S-CRITICAL, CRITICAL, NEAR, ERROR.
-    int longHits_ = 0, chipsLeft_ = 0, sustainedLeft_ = 0;
+    std::mt19937 random_;
+    battle::JudgmentPool pool_;
     size_t playerIndex_ = 0, cpuIndex_ = 0;
-    Points player_, cpu_;
+    battle::Points player_, cpu_;
 };
 
 } // namespace sdvx

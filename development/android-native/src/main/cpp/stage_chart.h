@@ -51,6 +51,15 @@ struct StageScoreSection {
     StageScore score{};
 };
 
+struct ScoreTimeline {
+    std::vector<StageScoreSection::Point> points;
+    double gaugeGain;
+};
+
+inline double effectiveGaugeChange(double gain, bool chip, bool hit, bool near) {
+    return hit ? gain * (chip ? 4 : 1) * (near ? 1. / 3 : 1) : chip ? -.02 : -.005;
+}
+
 struct StageNote {
     int button;
     double start, end;
@@ -145,6 +154,7 @@ public:
     bool failedRate() const { return failedRate_; }
     void forceCrash() { stats_.gauge = 0; failedRate_ = true; }
     const StageScore& stats() const { return stats_; }
+    ScoreTimeline scoreTimeline() const;
     std::span<const StageScoreSection> scoreSections() const { return scoreSections_; }
     int score() const;
     int exScore() const;

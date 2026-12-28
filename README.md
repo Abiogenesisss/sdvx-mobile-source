@@ -19,7 +19,7 @@
 
 ### 游玩模式
 
-当前源码的 8 个模式中，5 个已接入本地玩法，3 个尚未开放。下表按菜单顺序排列。支付使用本地模拟余额或投币。
+当前源码的 8 个模式中，6 个已接入本地玩法。FRIEND 和 SINGLE BATTLE 尚未开放。下表按菜单顺序排列。支付使用本地模拟余额或投币。
 
 | 模式 | 进度 | 当前可用内容 |
 | --- | --- | --- |
@@ -29,7 +29,7 @@
 | NORMAL（普通游玩） | 已接入 | LIGHT START 可玩 1～3 首，失败后结束。STANDARD START 保底 3 首，手动通过第 3 首可进 EX TRACK。 |
 | FRIEND（店内好友匹配） | 未接入 | 仅显示菜单入口，无法组队。 |
 | MEGAMIX BATTLE（混音对战） | 已接入离线 CPU 对战 | 支持 ONLINE 房号输入、LOCAL 等待、先后手抽签、12 轮混音、过门换曲和 EXCEED GEAR。两条路线均由 CPU 补位。 |
-| ARENA BATTLE（竞技场对战） | 未接入 | 可查看支付选项，尚不能开始对战。 |
+| ARENA BATTLE（竞技场对战） | 已接入离线 CPU 对战 | 1 人对 3 名 CPU，四席各选一曲。支持普通场、ULTIMATE、积分制和总分制。 |
 | SINGLE BATTLE（单人对战） | 未接入 | 可查看支付选项，尚不能开始对战。 |
 
 **BLASTER GATE 是可选挑战。** 普通选曲保留原有可玩范围，挑战进度单独保存。BLASTER START 可直接挑战，STANDARD START 在 BLASTER ENERGY 满 100% 时可挑战一次。文件夹只显示本机有谱面且尚未达成的[活动目标](docs/BUILD.md#blaster-gate-曲目数据)。VARIANT GATE 和 VARIANT POWER 尚未接入。

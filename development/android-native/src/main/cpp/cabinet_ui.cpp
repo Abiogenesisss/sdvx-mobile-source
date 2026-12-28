@@ -15,11 +15,12 @@ void Cabinet::updateMenuInput() {
     constexpr std::array views{
         "title", "entry", "room", "generator", "generator", "crew", "caution", "mode", "credit",
         "skill", "songs", "matching", "", "result", "summary", "exit", "", "game-end", "settings",
-        "mix-format", "mix-wait"
+        "battle-format", "battle-wait", "difficulty"
     };
     const auto view = lanePreview_ ? "lane" : page_ == Page::Songs && megamixLevels() ? "megamix-levels"
-        : page_ == Page::Matchmake && (megamix_->match.phase == MegamixMatch::Phase::RoomCode ||
-            megamix_->match.phase == MegamixMatch::Phase::CloseCode) ? (landscape() ? "mix-keypad" : "mix-code")
+        : page_ == Page::Matchmake && (battleMatch_.phase == BattleMatch::Phase::RoomCode ||
+            battleMatch_.phase == BattleMatch::Phase::CloseCode) ? (landscape() ? "battle-keypad" : "battle-code")
+        : page_ == Page::Matchmake && arenaMode() && battleMatch_.phase == BattleMatch::Phase::Search ? "arena-wait"
         : page_ == Page::Songs && sortOpen_ ? "sort"
         : page_ == Page::Songs && songConfirm_ ? "difficulty" : views[static_cast<size_t>(page_)];
     auto* next = inputDocument_->GetElementById(view);
@@ -61,6 +62,7 @@ void Cabinet::updateMenuInput() {
     }
     case Page::Summary:
         page.SetClass("summary-main", skillTitleAt_ < 0);
+        page.SetClass("arena-result", arena_ && now_ - entered_ >= arena_->boardDelay);
         page.SetClass("summary-bonus", skillTitleAt_ < 0 &&
             (skillBonusPhase_ == SkillBonusPhase::Waiting || skillBonusPhase_ == SkillBonusPhase::Ready));
         page.SetClass("summary-title", skillTitleAt_ >= 0 && skillTitleDecidedAt_ < 0
@@ -94,7 +96,7 @@ void Cabinet::updateMenuInput() {
         page.SetClass("controller", controllerSettings());
         page.SetClass("general", general);
         page.SetClass("premium-options", general && premium);
-        page.SetClass("score-options", general && (premium || sessionType_ != StartType::Light));
+        page.SetClass("score-options", general && (premium || !lightStart()) && !lockedScoreOptions());
         page.SetClass("option-popup", general && optionPopup_ >= 0);
         const float searchTop = searchEditing_ ? keyboardBarTop_ : 1008.f;
         inputView_->GetElementById("search-edit-target")->SetProperty(Rml::PropertyId::Top, {searchTop, Rml::Unit::PX});
@@ -168,16 +170,16 @@ void Cabinet::menuAction(std::string_view action, int value) {
     else if (action == "payment-choice") {
         const int count = int(modePayments(modeIndex_).size());
         if (value < count || value == 4) { creditFocus_ = value == 4 ? count : value; confirm(); }
-    } else if (action == "mix-format") {
-        auto& m = megamix_->match;
-        if (m.phase != MegamixMatch::Phase::Format ||
-            now_ - m.since < render_.afpDuration("megamix/match", "page_arena", "in")) return;
-        m.local = value != 0;
-        confirm();
-    } else if (action == "mix-digit") matchDigit(value);
-    else if (action == "mix-pad") toggleMatchPad();
-    else if (action == "mix-settings") {
-        if (megamix_->match.phase == MegamixMatch::Phase::RoomCode && megamix_->match.fullAt < 0) openSettings();
+    } else if (action == "battle-format") {
+        chooseBattleFormat(value != 0, false);
+    } else if (action == "arena-vote") {
+        voteArena(value != 0);
+    } else if (action == "arena-result") {
+        switchArenaResult();
+    } else if (action == "battle-digit") matchDigit(value);
+    else if (action == "battle-pad") toggleMatchPad();
+    else if (action == "battle-settings") {
+        if (battleMatch_.phase == BattleMatch::Phase::RoomCode && battleMatch_.fullAt < 0) openSettings();
     } else if (action == "songs-folder") toggleWheel(Wheel::Folder);
     else if (action == "songs-sort") toggleWheel(Wheel::Sort);
     else if (action == "songs-end") requestPremiumExit();
@@ -192,6 +194,7 @@ void Cabinet::menuAction(std::string_view action, int value) {
     } else if (action == "megamix-decide") {
         confirm();
     } else if (action == "songs-difficulty") {
+        if (page_ == Page::ArenaLevel) { selectArenaLevel(value); return; }
         if ((megamix_ || blasterFolder()) && wheel_ == Wheel::Songs) {
             const auto [begin, end] = chartRange(song(), activeFolderKind());
             if (value < begin || value >= end) return;

@@ -151,9 +151,15 @@ SCENES = {
             "clips": {
                 "hud_loop": {"start": "hud_loop", "frames": 1,
                              "options": {"hidden_instances": ["track_time_usr"]}},
+                # 180440d09 replaces the score child, keeping the eight
+                # ordinary digits and exposing a separate five-digit EX field.
+                "hud_loop_ex": {"start": "hud_loop", "frames": 1, "options": {
+                    "hidden_instances": ["track_time_usr", "score_exscore_usr", "score_maxchain_usr"],
+                    "replace_instances": {"hud_score_usr": ["hud_score_ex", "hud_score_ex"]}}},
             },
             "options": {"texture_slots": {f"score_{'0' * digits}_usr": ["num_score_0"] for digits in range(1, 9)}},
         },
+        "hud_score_ex": {"clips": {"0": {"start": 0, "frames": 1}}},
         "hud_time": {"clips": {"music_start": {"start": "music_start", "frames": 1001}}},
         "small_1_stagemain": {"clips": {"0": {"start": 0, "frames": 1}},
                             "options": {"include": ["base_small_result_bg", "base_small_stagemain"]}},

@@ -24,32 +24,37 @@
                 </div>
             </div>
         </div>
-        <div id="mix-format" class="input-view">
-            <div class="target" data-action="mix-format" data-value="0" style="left:150px; top:684px; width:780px; height:120px;"></div>
-            <div class="target" data-action="mix-format" data-value="1" style="left:150px; top:807px; width:780px; height:120px;"></div>
+        <div id="battle-format" class="input-view">
+            <div class="target" data-action="battle-format" data-value="0" style="left:150px; top:684px; width:780px; height:120px;"></div>
+            <div class="target" data-action="battle-format" data-value="1" style="left:150px; top:807px; width:780px; height:120px;"></div>
         </div>
-        <div id="mix-wait" class="input-view">
+        <div id="arena-wait" class="input-view">
+            <div class="target" data-action="arena-vote" data-value="0" style="left:150px; top:826px; width:780px; height:120px;"></div>
+            <div class="target" data-action="arena-vote" data-value="1" style="left:150px; top:974px; width:780px; height:120px;"></div>
             <div class="target" data-action="confirm" data-value="0" style="left:7px; top:1418px; width:1066px; height:80px;"></div>
         </div>
-        <div id="mix-code" class="input-view">
-            <div class="target" data-action="mix-pad" data-value="0" style="left:0px; top:735px; width:1080px; height:303px;"></div>
+        <div id="battle-wait" class="input-view">
+            <div class="target" data-action="confirm" data-value="0" style="left:7px; top:1418px; width:1066px; height:80px;"></div>
+        </div>
+        <div id="battle-code" class="input-view">
+            <div class="target" data-action="battle-pad" data-value="0" style="left:0px; top:735px; width:1080px; height:303px;"></div>
             <div class="target" data-action="confirm" data-value="0" style="left:0px; top:1038px; width:1080px; height:147px;"></div>
         </div>
-        <div id="mix-keypad" class="input-view">
-            <div class="target" data-action="mix-pad" data-value="0" style="left:10px; top:7px; width:106px; height:106px;"></div>
-            <div class="target" data-action="mix-settings" data-value="0" style="left:131px; top:23px; width:250px; height:90px;"></div>
-            <div class="target" data-action="mix-pad" data-value="0" style="left:409px; top:475px; width:58px; height:58px;"></div>
-            <div class="target" data-action="mix-digit" data-value="7" style="left:84px; top:493px; width:96px; height:94px;"></div>
-            <div class="target" data-action="mix-digit" data-value="8" style="left:186px; top:493px; width:96px; height:94px;"></div>
-            <div class="target" data-action="mix-digit" data-value="9" style="left:288px; top:493px; width:96px; height:94px;"></div>
-            <div class="target" data-action="mix-digit" data-value="4" style="left:84px; top:590.5px; width:96px; height:94px;"></div>
-            <div class="target" data-action="mix-digit" data-value="5" style="left:186px; top:590.5px; width:96px; height:94px;"></div>
-            <div class="target" data-action="mix-digit" data-value="6" style="left:288px; top:590.5px; width:96px; height:94px;"></div>
-            <div class="target" data-action="mix-digit" data-value="1" style="left:84px; top:688px; width:96px; height:94px;"></div>
-            <div class="target" data-action="mix-digit" data-value="2" style="left:186px; top:688px; width:96px; height:94px;"></div>
-            <div class="target" data-action="mix-digit" data-value="3" style="left:288px; top:688px; width:96px; height:94px;"></div>
-            <div class="target" data-action="mix-digit" data-value="0" style="left:84px; top:785.5px; width:96px; height:94px;"></div>
-            <div class="target" data-action="mix-digit" data-value="-1" style="left:184.5px; top:892px; width:198px; height:94px;"></div>
+        <div id="battle-keypad" class="input-view">
+            <div class="target" data-action="battle-pad" data-value="0" style="left:10px; top:7px; width:106px; height:106px;"></div>
+            <div class="target" data-action="battle-settings" data-value="0" style="left:131px; top:23px; width:250px; height:90px;"></div>
+            <div class="target" data-action="battle-pad" data-value="0" style="left:409px; top:475px; width:58px; height:58px;"></div>
+            <div class="target" data-action="battle-digit" data-value="7" style="left:84px; top:493px; width:96px; height:94px;"></div>
+            <div class="target" data-action="battle-digit" data-value="8" style="left:186px; top:493px; width:96px; height:94px;"></div>
+            <div class="target" data-action="battle-digit" data-value="9" style="left:288px; top:493px; width:96px; height:94px;"></div>
+            <div class="target" data-action="battle-digit" data-value="4" style="left:84px; top:590.5px; width:96px; height:94px;"></div>
+            <div class="target" data-action="battle-digit" data-value="5" style="left:186px; top:590.5px; width:96px; height:94px;"></div>
+            <div class="target" data-action="battle-digit" data-value="6" style="left:288px; top:590.5px; width:96px; height:94px;"></div>
+            <div class="target" data-action="battle-digit" data-value="1" style="left:84px; top:688px; width:96px; height:94px;"></div>
+            <div class="target" data-action="battle-digit" data-value="2" style="left:186px; top:688px; width:96px; height:94px;"></div>
+            <div class="target" data-action="battle-digit" data-value="3" style="left:288px; top:688px; width:96px; height:94px;"></div>
+            <div class="target" data-action="battle-digit" data-value="0" style="left:84px; top:785.5px; width:96px; height:94px;"></div>
+            <div class="target" data-action="battle-digit" data-value="-1" style="left:184.5px; top:892px; width:198px; height:94px;"></div>
             <div class="target" data-action="confirm" data-value="0" style="left:700px; top:618px; width:1080px; height:147px;"></div>
         </div>
     </body>

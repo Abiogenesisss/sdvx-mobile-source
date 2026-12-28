@@ -1,4 +1,5 @@
 #include "stage.h"
+#include "arena.h"
 #include "stage_vox.h"
 #include "stage_automation.h"
 #include "stage_megamix.h"
@@ -15,6 +16,7 @@
 #include <deque>
 #include <nlohmann/json.hpp>
 #include <numbers>
+#include <limits>
 #include <random>
 #include <stdexcept>
 #include <utility>
@@ -117,6 +119,13 @@ constexpr std::array<std::string_view, 5> chainMilestoneClips{
 };
 std::string songFile(const Selection& selection, std::string_view file) {
     return file.starts_with("music/") ? std::string(file) : selection.asset(file);
+}
+
+nlohmann::json loadStageChart(const Selection& selection) {
+    const auto path = songFile(selection, selection.chart);
+    static const auto judgment = nlohmann::json::parse(readAsset("songs/judgment.json"));
+    const auto raw = selection.externalChart ? readExternalAsset(path) : readAsset(path);
+    return parseVox(raw, judgment, selection.maxExscore);
 }
 
 uint32_t littleEndian(const char* bytes, int count) {
@@ -503,6 +512,7 @@ struct Stage::SongData {
     std::shared_ptr<const std::string> music;
     std::vector<int16_t> dryPcm;
     std::unique_ptr<MegamixSource> mix;
+    std::vector<arena::Pulse> rivals;
     std::shared_ptr<const StageScene::Source> scene;
 
     std::unique_ptr<StageChart> makeChart(const PlayOptions& options) const {
@@ -512,12 +522,22 @@ struct Stage::SongData {
 };
 
 Stage::Preparation Stage::prepareTrack(const Selection& selection, PlayOptions options, std::shared_ptr<const SongData> song) {
-    if (!song) song = prepareSong(selection);
-    auto chart = song->makeChart(options);
-    return {std::move(song), options, std::move(chart)};
+    if (song) return {song, options, song->makeChart(options)};
+    auto data = prepareSong(selection);
+    auto chart = data->makeChart(options);
+    if (selection.arena) {
+        // Keep the submitted chart for the three AI seats when the human
+        // changes difficulty. Only this case needs a second VOX timeline.
+        const auto& round = *selection.arena;
+        const auto& cpu = round.opponents;
+        auto timeline = cpu.chart == selection.chart ? chart->scoreTimeline()
+            : StageChart(loadStageChart(cpu), false, false, false).scoreTimeline();
+        data->rivals = arena::simulate(timeline, cpu.level, round.seed);
+    }
+    return {std::move(data), options, std::move(chart)};
 }
 
-std::shared_ptr<const Stage::SongData> Stage::prepareSong(const Selection& selection) {
+std::shared_ptr<Stage::SongData> Stage::prepareSong(const Selection& selection) {
     auto song = std::make_shared<SongData>();
     if (selection.megamix) {
         const auto& set = *selection.megamix;
@@ -533,10 +553,7 @@ std::shared_ptr<const Stage::SongData> Stage::prepareSong(const Selection& selec
         song->scene = StageScene::load(selection);
         return song;
     }
-    const auto chart = songFile(selection, selection.chart);
-    static const auto judgment = nlohmann::json::parse(readAsset("songs/judgment.json"));
-    const auto raw = selection.externalChart ? readExternalAsset(chart) : readAsset(chart);
-    song->chart = parseVox(raw, judgment, selection.maxExscore);
+    song->chart = loadStageChart(selection);
     const auto path = selection.asset(selection.music);
     auto bytes = selection.externalMusic ? readExternalAsset(path) : readAsset(path);
     if (path.ends_with(".s3v")) {
@@ -552,7 +569,7 @@ std::shared_ptr<const Stage::SongData> Stage::prepareSong(const Selection& selec
 void Stage::queueGraphics(Render& render, const Selection& selection) {
     const std::array<std::string_view, 9> folders{"hud", "hud_chain", "button_hit", "beam",
         "stage_buttons", "game_nemsys", "laser_effect", "laser_notice", "stage_ready"};
-    render.queueAfpData(folders);
+    render.queueAfpData(folders, selection.arena ? "arena/hud" : "");
     if (selection.megamix) {
         constexpr std::array<std::string_view, 3> extra{"megamix/hud", "megamix/pad", "megamix/result"};
         render.queueAfpData(extra);
@@ -683,9 +700,10 @@ struct Stage::Impl {
             "gauge_effective_stagemain"
         };
         for (auto name : hidden) hudBindings.emplace(name, "");
-        const bool finalTrack = options.courseTracks ? options.trackNumber == options.courseTracks : options.trackNumber >= 3;
-        const auto trackArt = options.practiceUntil > 0 ? "06" : !options.courseTracks && options.trackNumber == 4 ? "05" : finalTrack ? "04"
-            : options.trackNumber == 3 ? "03" : options.trackNumber == 2 ? "02" : "01";
+        if (selection.arena) hudBindings.emplace("gamehud_top_logo", "");
+        const int tracks = options.courseTracks ? options.courseTracks : selection.arena ? 4 : 3;
+        const auto trackArt = options.practiceUntil > 0 ? "06" : options.trackNumber > tracks ? "05"
+            : options.trackNumber == tracks ? "04" : options.trackNumber == 3 ? "03" : options.trackNumber == 2 ? "02" : "01";
         hudBindings["hud_track_06"] = "hud/hud_track_" + std::string(trackArt) + ".png";
         hudBindings["jk_1580_5_ss"] = jacket;
         gaugeBindings.emplace("shape_gauge_effective_stagemain_shape9, untextured", "");
@@ -970,6 +988,12 @@ struct Stage::Impl {
             chart.stats().gauge, chart.stats().maxChain, chart.stats().critical + chart.stats().near + chart.stats().errors);
     }
 
+    arena::Live standings(double clock) const {
+        const auto& cpu = song->rivals;
+        return arena::live(cpu, clock, playChart->score(), playChart->exScore(),
+                           selection.arena->ultimate);
+    }
+
     void makeResult(double now) {
         const auto& chart = *playChart;
         const auto& stats = chart.stats();
@@ -984,6 +1008,11 @@ struct Stage::Impl {
         report.score = chart.score();
         report.grade = grade(report.score);
         report.exScore = chart.exScore();
+        if (selection.arena) {
+            const auto final = standings(std::numeric_limits<double>::infinity());
+            report.arenaScores = final.scores;
+            report.arenaExScores = final.exScores;
+        }
         report.maxExScore = stats.maxEx;
         report.critical = stats.critical;
         report.sCritical = chart.judgments()[0][4] + chart.judgments()[0][6];
@@ -1231,6 +1260,7 @@ struct Stage::Impl {
         if (megamix) megamix->prepare(render, deferTextures);
         movie("stage_ready", "ready", megamix ? "megamix_out" : "matching_out");
         for (const auto& [folder, name, clip] : commonStageMovies) movie(folder, name, clip);
+        if (options.exScore && !megamix) movie("hud", "hud_main", "hud_loop_ex");
         movie("hud", "hud_time", "music_start");
         movie("hud", "small_1_stagemain", "0");
         movie("hud", options.permissiveRate >= 0 ? "gauge_permissive_stagemain"
@@ -1252,7 +1282,13 @@ struct Stage::Impl {
         for (int digit = 0; digit < 10; ++digit) {
             const auto suffix = std::to_string(digit) + ".png";
             for (const auto stem : stageDigits) image(std::string(stem) + suffix);
-            if (previousBest > 0) image("hud/num_score_small_" + suffix);
+            if (previousBest > 0 || selection.arena) image("hud/num_score_small_" + suffix);
+        }
+        if (selection.arena) {
+            movie("arena/hud", "gauge_effective_rival", "0_per");
+            for (int i = 1; i <= 4; ++i) image("arena/hud/ranking_no_0" + std::to_string(i) + ".png");
+            image("megamix/psd_crew_cpu.png");
+            image("subscreen/cards/ap_07_0001.png");
         }
         if (chart.lasers.empty()) return;
         const bool slams = std::ranges::any_of(chart.lasers, &StageLaser::slam);
@@ -1716,7 +1752,7 @@ struct Stage::Impl {
         if (startHeld) hudBindings.erase("pt_sousa");
         else hudBindings["pt_sousa"] = "";
         const auto& stats = chart.stats();
-        if (int score = options.exScore ? chart.exScore() : chart.score(); score != displayedScore) {
+        if (int score = chart.score(); score != displayedScore) {
             displayedScore = score;
             for (int digit = 0; digit < 8; ++digit) {
                 auto& binding = hudBindings["score_" + std::string(digit + 1, '0') + "_usr"];
@@ -1744,7 +1780,29 @@ struct Stage::Impl {
         char timer[16];
         std::snprintf(timer, sizeof(timer), "%02d:%02d", left / 60, left % 60);
         // Offline play uses NABLA hud_main. Its FRAME labels retain the authored layout.
-        render.afp("hud", "hud_main", "hud_loop", 0, false, {0, 0, Width, Height}, hudBindings);
+        render.afp("hud", "hud_main", options.exScore ? "hud_loop_ex" : "hud_loop", 0, false, {0, 0, Width, Height}, hudBindings);
+        if (selection.arena) {
+            const auto live = standings(clock);
+            // top_frame.monitor01..03 and hud_main.stagemain_mine use
+            // the same 75% small_1_stagemain card and ranking slot.
+            const auto rank = [&](int seat, float x, float y) {
+                render.image("arena/hud/ranking_no_0" + std::to_string(live.ranks[seat]) + ".png",
+                             {x + 288.75f, y + 15, 45, 42});
+            };
+            for (int i = 1; i < 4; ++i) {
+                const float x = 12.f + 343 * (i - 1);
+                render.afp("hud", "small_1_stagemain", "0", 0, false, {x,-.5f,450,375});
+                drawProfileCard(render, {x+56.25f,6.25f,225,225}, cpuCard(i), true);
+                drawHorizontalLevel(render, selection.arena->opponents, {x+55.5f,228.06f,103.5f,25.875f});
+                const int frame = int(std::lround(live.gauges[i-1] * 320));
+                render.afp("arena/hud", "gauge_effective_rival", "0_per", frame * 1000. / 120 + .01, false,
+                           {x+281.25f,6.25f,15,225});
+                const bool ex = selection.arena->ultimate;
+                number(render, ex ? live.exScores[i] : live.scores[i], ex ? 5 : 8, x+279, 234, 15, "num_score_small");
+                rank(i, x, -.5f);
+            }
+            rank(0, -46, 729.5f);
+        }
         // 18042f648 seeks track_time_usr by truncating progress * music_end.
         const int progressFrame = static_cast<int>(std::clamp(clock / chart.endMs, 0.0, 1.0) * 1000);
         render.afp("hud", "hud_time", "music_start", progressFrame * 1000.0 / 120 + .01,
@@ -1755,7 +1813,12 @@ struct Stage::Impl {
         render.text(timer, 172, 697, 23, White, TextAlign::Center, 88, TextFont::Display);
         if (options.practiceUntil > 0) render.text(options.autoRetry ? "ON" : "OFF", 984, 1857, 17);
         if (options.autoPlay) render.text("AUTO", 933, 1857, 20, White, TextAlign::Right, 85, TextFont::Display);
-        if (options.exScore) render.text("EX SCORE", 790, 369, 16);
+        if (options.exScore) {
+            // hud_score_ex.score_exscore_usr, 1804412ff.
+            char ex[16];
+            std::snprintf(ex, sizeof(ex), "%05d", chart.exScore());
+            render.text(ex, 971, 465, 25.6f, White, TextAlign::Center, 94, TextFont::Display, 4, {.125f,.125f,.125f,1});
+        }
     }
 
     void drawHudTrack() {
@@ -1779,7 +1842,7 @@ struct Stage::Impl {
         render.afp("hud", "small_1_stagemain", "0", 0, false, {-46,729.5f,450,375});
         drawProfileCard(render, {10.25f,736.25f,225,225}, player);
         drawHorizontalLevel(render, selection, {9.5f,958.06f,103.5f,25.875f});
-        if (previousBest > 0) number(render, previousBest, 8, 240, 963, 18, "num_score_small");
+        if (previousBest > 0) number(render, previousBest, 8, 233, 964, 15, "num_score_small");
     }
 
     void drawCombo(double now, bool milestone) {

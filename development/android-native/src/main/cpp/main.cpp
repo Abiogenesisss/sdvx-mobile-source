@@ -542,7 +542,7 @@ int run(SDL_Window* window) {
                 && loadingTrack->chart == wanted->chart && loadingTrack->music == wanted->music
                 && loadingTrack->externalChart == wanted->externalChart && loadingTrack->externalMusic == wanted->externalMusic
                 && loadingTrack->background == wanted->background && loadingTrack->chartKey == wanted->chartKey
-                && loadingTrack->megamix == wanted->megamix;
+                && loadingTrack->megamix == wanted->megamix && loadingTrack->arena == wanted->arena;
             if (loadingTrack && !sameTrack && (!songLoad.valid() || ready) && graphicsReady) {
                 // A player can go back from MATCHING. Let its worker finish
                 // without joining on the render thread or publishing stale data.

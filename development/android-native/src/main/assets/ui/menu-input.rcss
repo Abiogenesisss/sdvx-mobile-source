@@ -28,6 +28,7 @@ body, .input-view, .target-group, .target-list, #sort-options { pointer-events:n
 #result.result-character .result-character,
 #result.result-celebrating .result-celebrating,
 #summary.summary-main .summary-main,
+#summary.arena-result .arena-result,
 #summary.summary-bonus .summary-bonus,
 #summary.summary-title .summary-title,
 .input-view.achievements .achievements,

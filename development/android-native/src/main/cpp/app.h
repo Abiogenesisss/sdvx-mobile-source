@@ -219,6 +219,7 @@ struct GameInput {
 
 struct MegamixSet;
 struct MegamixResult;
+struct ArenaTrack;
 struct Selection {
     std::string folder, chart, jacket, title, artist, difficulty, label, charter, illustrator;
     int id = 0, level = 0, bpmMin = 0, bpmMax = 0, background = 0;
@@ -228,12 +229,19 @@ struct Selection {
     int maxExscore = 0;
     std::string chartKey{}; // Stable difficulty key for scores and authored stage routes.
     std::shared_ptr<const MegamixSet> megamix{};
+    std::shared_ptr<const ArenaTrack> arena{};
     std::string asset(std::string_view file) const { return "music/" + folder + "/" + std::string(file); }
     std::string presentation(std::string_view file) const {
         return "songs/" + std::to_string(id == 1580 ? 666 : id) + "/" + std::string(file);
     }
 };
 
+// Changing difficulty in a free match leaves the AI on the submitted chart.
+struct ArenaTrack {
+    Selection opponents;
+    uint32_t seed;
+    bool ultimate;
+};
 void drawLevelBadge(Render&, std::string_view difficulty, int tenths, Rect bounds);
 void drawHorizontalLevel(Render&, const Selection&, Rect bounds, float numberScaleY = 1);
 
@@ -245,6 +253,7 @@ struct PlayerCard {
     int skillFrame = 0;
 };
 void drawProfileCard(Render&, Rect bounds, const PlayerCard&, bool cpu = false);
+PlayerCard cpuCard(int seat);
 void drawForceWidget(Render&, Rect bounds, int force);
 
 inline constexpr int DefaultNemsysSkin = 47, NemsysSkinCount = 60;
@@ -305,5 +314,6 @@ struct Result {
     std::array<int, 5> timingCounts{};
     bool retry = false, cancelled = false, autoPlay = false;
     std::shared_ptr<const MegamixResult> megamix{};
+    std::array<int, 4> arenaScores{}, arenaExScores{};
 };
 }

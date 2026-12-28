@@ -12,9 +12,12 @@ enum class NavigatorCue {
     CrewSelect, CrewConfirmed, AppealCardSelect, AppealCardSaved, Leave,
     Generator, Valkyrie, Mode, Payment, FirstTrack, SecondTrack, FinalTrack, ExtraTrack, SongPrompt,
     PremiumStart, Matching, ArenaSearch, ForceIncrease, ForceLevelUp, ForceClassUp,
+    ArenaLeading, ArenaLeadingAlt, ArenaFirst, ArenaFirstAlt, ArenaTrailing, ArenaTrailingAlt, ArenaSecond,
     SkillLevelUp, SkillFailed, MusicUnlocked, MusicUnlockedAlt, EffectUnlocked,
     MegamixWin, MegamixLose, MegamixDraw, Total, Continue, ContinueYes, ContinueNo, Saved, FarewellAlternate, Farewell
 };
+
+NavigatorCue arenaResultCue(int round, int rank, bool alternate);
 
 class Navigator {
 public:

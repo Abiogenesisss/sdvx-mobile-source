@@ -327,6 +327,7 @@ void Cabinet::preload() {
     render_.queueAfp("selection_ui", "panel_folder", "in_end");
     render_.queueAfp("selection_ui", "panel_folder_sub", "in_end");
     render_.queueAfp("selection_ui", "window_select", "in");
+    render_.queueImage("selection_ui/tex/cursor_level.png");
     render_.queueAfp("selection_ui", "sort", "in");
     for (const auto path : {"selection_ui/panel_effective.png", "selection_ui/panel_excessive.png",
                             "selection_ui/panel_excessive_ars.png", "selection_ui/panel_ultra.png",
@@ -372,7 +373,9 @@ void Cabinet::restoreGraphics() {
     entryProfileReady_ = false;
     modeLabelsReady_ = false;
     blasterMaskText_ = {};
-    if (megamix_) megamix_->match.labelsReady = megamix_->labelsReady = false;
+    battleMatch_.labelsReady = false;
+    if (megamix_) megamix_->labelsReady = false;
+    if (arena_) arena_->labelsReady = false;
     if (blasterUnlock_) blasterUnlock_->artReady = false;
     nextAreaLabelsReady_ = false;
     matchingCardReady_ = false;
@@ -412,7 +415,7 @@ bool Cabinet::blasterPassActive() const {
 
 std::string_view Cabinet::blasterRestriction() const {
     // 18029bc3f, folder 0x9a. PASS affects rewards, not entry eligibility.
-    if (sessionType_ == StartType::Light) return "ライトスタートでは選択できません。";
+    if (lightStart()) return "ライトスタートでは選択できません。";
     if (sessionType_ == StartType::Premium) return "プレミアムタイムスタートでは選択できません。";
     if (sessionType_ == StartType::Blaster ||
         (sessionType_ == StartType::Standard && blasterEnergy_ == MaxBlasterEnergy)) return {};
@@ -613,6 +616,7 @@ void Cabinet::saveProfile() const {
 }
 
 const Cabinet::Chart& Cabinet::chart() const {
+    if (arena_) return songs_[arenaRound().pick.song].charts[arena_->chart];
     if (activeCourse_) {
         const auto [songIndex, chartIndex] = courses_[*activeCourse_].tracks[track_ - 1];
         return songs_[songIndex].charts[chartIndex];
@@ -754,6 +758,7 @@ std::pair<int, int> Cabinet::chartRange(const Song& entry, FolderKind kind) cons
     }
     const int count = int(entry.charts.size());
     if (kind == FolderKind::BlasterGate) {
+        if (arenaMode()) return {};
         const auto found = blasterTargets_.find(entry.charts.front().track.id);
         if (found == blasterTargets_.end()) return {};
         // 18028f5ed drops acquired targets. NABLA registers either the regular
@@ -1288,16 +1293,21 @@ void Cabinet::enter(Page next, bool newTrack) {
         music = "menu/audio/bgm_ver7_01_title.wav";
         break;
     case Page::Pin: case Page::Room: case Page::Generator: case Page::Valkyrie:
-    case Page::Caution: case Page::Mode: case Page::Credit: case Page::Crew: case Page::Skill: case Page::MixFormat:
+    case Page::Caution: case Page::Mode: case Page::Credit: case Page::Crew: case Page::Skill: case Page::BattleFormat:
         music = "menu/audio/bgm_ver7_02_modeselect.wav"; break;
     case Page::Matchmake: music = "megamix/match/sound/arena.wav"; break;
+    case Page::ArenaLevel:
+        music = "flow/matching.wav";
+        songOverlayAt_ = now_;
+        play(DifficultyOpen);
+        break;
     case Page::Matching:
         music = "flow/matching.wav";
         matchingGo_ = matchingSound_ = false;
         matchingCardReady_ = false;
         break;
     case Page::Result: music = "result/bgm.wav"; break;
-    case Page::Summary: music = megamix_ ? "result/bgm.wav" : "entry_flow/total.wav"; break;
+    case Page::Summary: music = megamix_ || arena_ ? "result/bgm.wav" : "entry_flow/total.wav"; break;
     case Page::Exit: if (premiumExit()) music = activeMusic_; break;
     case Page::Settings: music = activeMusic_; break;
     default: break;
@@ -1341,7 +1351,7 @@ void Cabinet::enter(Page next, bool newTrack) {
         break;
     }
     case Page::Room:
-        if (previous == Page::Credit || previous == Page::MixFormat) {
+        if (previous == Page::Credit || previous == Page::BattleFormat) {
             roomStarted_ = now_;
             roomFocus_ = 1;
             cue = Room;
@@ -1358,15 +1368,17 @@ void Cabinet::enter(Page next, bool newTrack) {
         break;
     case Page::Mode:
         megamix_.reset();
+        arena_.reset();
         if (previous != Page::Credit) modeStarted_ = now_;
         if (previous == Page::Pin) play("entry_flow/mode.wav");
         if (previous != Page::Credit && previous != Page::Settings) cue = Mode;
         break;
     case Page::Credit: play(EntryOpenLow); break;
-    case Page::MixFormat:
-        setMatchPhase(MegamixMatch::Phase::Format);
+    case Page::BattleFormat:
+        setMatchPhase(BattleMatch::Phase::Format);
         break;
     case Page::Matchmake: cue = Matching; break;
+    case Page::ArenaLevel: cue = Silent; break;
     case Page::Caution:
         cautionOpened_ = cautionClosing_ = false;
         render_.queueAfp("shutter_nabla", "shutter_default", "loop");
@@ -1417,7 +1429,20 @@ void Cabinet::enter(Page next, bool newTrack) {
         skillTitleAt_ = skillTitleFocusAt_ = skillTitleDecidedAt_ = -1;
         skillBonusPhase_ = SkillBonusPhase::Pending;
         skillResultIntroMs_ = skillChangeAt_ = skillChangeEnd_ = 0;
-        if (megamix_) {
+        if (arena_) {
+            summaryCountDone_ = true;
+            arena_->labelsReady = false;
+            arena_->personal = false;
+            if (track_ == 4) {
+                cue = Silent;
+                const auto movie = arena_->finale();
+                arena_->announceAt = render_.afpDuration("arena/result", movie, "in");
+                arena_->boardDelay = arena_->announceAt + render_.afpDuration("arena/result", movie, "info_in")
+                    + 2000. + render_.afpDuration("arena/result", movie, "out");
+            } else {
+                cue = arenaResultCue(track_, arena_->series.board.ranks[0], SDL_rand(2));
+            }
+        } else if (megamix_) {
             summaryCountDone_ = true;
             cue = result_.outcome == "win" ? MegamixWin : result_.outcome == "lose" ? MegamixLose : MegamixDraw;
             play("megamix/sound/result.wav", .70003f);
@@ -1453,14 +1478,14 @@ void Cabinet::enter(Page next, bool newTrack) {
         navigator_.result(result_, resultChangedLamp_, selectedCrew_, now_, resultShineDuration_);
         if (resultShineDuration_ > 0) play(resultGradeSound_);
     }
-    else if (page_ == Page::Room && (previous == Page::Credit || previous == Page::MixFormat)) navigator_.enqueue(cue, now_);
-    else if (page_ != Page::Pin && page_ != Page::Settings && page_ != Page::Credit && page_ != Page::MixFormat && page_ != Page::Crew
+    else if (page_ == Page::Room && (previous == Page::Credit || previous == Page::BattleFormat)) navigator_.enqueue(cue, now_);
+    else if (page_ != Page::Pin && page_ != Page::Settings && page_ != Page::Credit && page_ != Page::BattleFormat && page_ != Page::Crew
         && !(page_ == Page::Mode && previous == Page::Credit)
         && !(page_ == Page::Songs && newTrack && transition_ && transition_->newTrack)
         && !(page_ == Page::Caution && previous == Page::Room)
         && !(page_ == Page::Room && previous == Page::Crew)) navigator_.play(cue, selectedCrew_, now_);
     if (page_ == Page::Matchmake)
-        setMatchPhase(megamix_->match.local ? MegamixMatch::Phase::Search : MegamixMatch::Phase::RoomCode);
+        setMatchPhase(megamix_ && battleMatch_.second ? BattleMatch::Phase::Search : BattleMatch::Phase::RoomCode);
     if (page_ == Page::Settings) {
         optionFocus_ = 0;
         optionPopup_ = -1;
@@ -1469,7 +1494,7 @@ void Cabinet::enter(Page next, bool newTrack) {
 
 void Cabinet::startTrackSelection() {
     if (sessionType_ == StartType::Premium && practiceUntil_ == 0) practiceUntil_ = now_ + 600000;
-    if (megamix_) go(Page::Matchmake);
+    if (battleMode()) go(Page::Matchmake);
     else if (sessionType_ == StartType::Skill) go(Page::Skill);
     else go(Page::Songs, true);
 }
@@ -1507,7 +1532,8 @@ void Cabinet::go(Page next, bool track) {
         searchEditing_ = false;
         resetInput();
     }
-    if (((page_ == Page::Songs || page_ == Page::Skill || page_ == Page::Result) && next == Page::Matching)
+    if (((page_ == Page::Songs || page_ == Page::Skill || page_ == Page::Result ||
+          page_ == Page::Summary || page_ == Page::ArenaLevel) && next == Page::Matching)
         || (page_ == Page::Songs && megamix_ && next == Page::Stage)) {
         if (page_ != Page::Result) quickRetries_ = 0;
         stageOptions_.randomSeed = SDL_rand_bits();
@@ -1731,7 +1757,11 @@ void Cabinet::update(double nowMs) {
             if (songConfirm_ && visibleCharts_[songIndex_] >= 0 && !enterSong) chartIndex_ = visibleCharts_[songIndex_];
             if (songConfirm_ && visibleCharts_[songIndex_] < 0 && !exChallengeFolder()) preferredChart_ = chartIndex_;
             sortOpen_=songConfirm_=songConfirmAccept_=false; songOverlayOutAt_=-1;
-            if (enterSong) { go(Page::Matching); return; }
+            if (enterSong) {
+                if (!arenaMode()) go(Page::Matching);
+                else if (dealArena()) beginArenaRound();
+                return;
+            }
         } else return;
     }
     if (page_ == Page::Settings && settingsLeavingAt_ >= 0
@@ -1754,7 +1784,7 @@ void Cabinet::update(double nowMs) {
     if (page_ == Page::Settings
         && ((settingsReturn_ == Page::Songs && sessionType_ != StartType::Premium && now_ - coveredAt_ >= songTime())
             || (settingsReturn_ == Page::Matching && now_ - coveredAt_ >= MatchTime)
-            || (settingsReturn_ == Page::Matchmake && now_ >= megamix_->match.deadline))) {
+            || (settingsReturn_ == Page::Matchmake && now_ >= battleMatch_.deadline))) {
         if (lanePreview_) {
             lanePreview_.reset();
             audio_.stopPreview(true);
@@ -1875,8 +1905,8 @@ void Cabinet::update(double nowMs) {
             play(EntryCloseHigh);
         }
     }
-    if (page_ == Page::MixFormat || page_ == Page::Matchmake) {
-        updateMegamixMatch();
+    if (page_ == Page::BattleFormat || page_ == Page::Matchmake) {
+        updateBattleMatch();
         return;
     }
     if (page_ == Page::Credit && paymentAcceptedAt_ >= 0) {
@@ -1895,12 +1925,12 @@ void Cabinet::update(double nowMs) {
             }
         }
         const double modeOutAt = paymentModeOutAt();
-        if (megamix_ && modeOutAt >= 0 && now_ >= modeOutAt && !megamix_->match.modeOut) {
-            megamix_->match.modeOut = true;
+        if (battleMode() && modeOutAt >= 0 && now_ >= modeOutAt && !battleMatch_.modeOut) {
+            battleMatch_.modeOut = true;
             play("megamix/match/sound/mode-out.wav", .7079458f);
         }
         if (modeOutAt >= 0 && now_ - modeOutAt >= render_.afpDuration("mode_flow", "mode_current", "out"))
-            enter(megamix_ ? Page::MixFormat : Page::Room);
+            enter(battleMode() ? Page::BattleFormat : Page::Room);
         return;
     }
     if (page_ == Page::Exit) {
@@ -1958,7 +1988,12 @@ void Cabinet::update(double nowMs) {
         }
         return;
     }
-    if (page_ == Page::Summary) {
+    if (page_ == Page::Summary && arena_) {
+        if (arena_->announceAt >= 0 && elapsed >= arena_->announceAt) {
+            navigator_.play(arenaResultCue(4, arena_->series.board.ranks[0], false), selectedCrew_, now_);
+            arena_->announceAt = -1;
+        }
+    } else if (page_ == Page::Summary) {
         const double resultAge = elapsed - skillResultIntroMs_;
         if (activeCourse_ && !skillPassed() && !skillFailureSpoken_ && resultAge >= 0) {
             skillFailureSpoken_ = true;
@@ -2075,7 +2110,8 @@ void Cabinet::update(double nowMs) {
     if ((page_ == Page::Caution && elapsed >= render_.afpDuration("caution_original","caution","0"))
         // 180550371 / 180551b0c: after the 60-second countdown, show 00 for a second and accept the focus.
         || (page_ == Page::Skill && elapsed >= skillReadyMs_ + SongTime + 1000)
-        || (page_ == Page::Result && elapsed >= ResultTime) || (page_ == Page::Summary && elapsed >= SummaryTime)
+        || (page_ == Page::ArenaLevel && elapsed >= ArenaLevelTime)
+        || (page_ == Page::Result && elapsed >= ResultTime) || (page_ == Page::Summary && elapsed >= SummaryTime + (arena_ ? arena_->boardDelay : 0.))
         || (page_ == Page::Saved && elapsed >= 4200 && navigator_.readyForVoice())
         || (page_ == Page::GameEnd && elapsed >= 8000 && navigator_.readyForVoice())) {
         confirm();
@@ -2159,7 +2195,7 @@ void Cabinet::setDisplayReady(bool ready, double now) {
         // Orientation changes are asynchronous. Start the submonitor's authored
         // entrance only after its surface is visible; session clocks keep running.
         if (landscape()) entered_ += now - displayWaitingAt_;
-        if (page_ == Page::Matchmake && landscape()) megamix_->match.padAt = now;
+        if (page_ == Page::Matchmake && landscape()) battleMatch_.padAt = now;
         if (transition_) transition_->started += now - displayWaitingAt_;
         displayWaitingAt_ = -1;
     }
@@ -2191,13 +2227,14 @@ const Selection* Cabinet::stagePreparation() {
         stageOptions_.excessive = stageOptions_.ultra = stageOptions_.ars =
             stageOptions_.sCritical = stageOptions_.autoPlay = false;
     }
-    if (sessionType_ == StartType::Light) {
+    if (lightStart()) {
         stageOptions_.ultra = stageOptions_.ars = stageOptions_.sCritical = stageOptions_.exScore = false;
     }
     if (megamix_) {
         stageOptions_.excessive = stageOptions_.ultra = stageOptions_.ars = false;
         stageOptions_.sCritical = stageOptions_.exScore = false;
     }
+    if (arenaUltimate()) stageOptions_.sCritical = stageOptions_.exScore = true;
     return &stageTrack();
 }
 
@@ -2251,6 +2288,11 @@ void Cabinet::stageFinished(const Result& result, double nowMs) {
     if (page_ != Page::Stage || transition_) return;
     now_ = nowMs;
     if (result.cancelled) {
+        if (arena_) {
+            // The committed round owns the same song and opponents after a cancellation.
+            go(arena_->series.chooseLevel(track_) ? Page::ArenaLevel : Page::Matching);
+            return;
+        }
         if (activeCourse_) {
             result_ = result;
             finishSkillCourse();
@@ -2316,6 +2358,12 @@ void Cabinet::stageFinished(const Result& result, double nowMs) {
         resultBlocks_ = stageBlocks(track.level, result, sessionPaidWithPaseli_, 99999999 - blocks_);
         blocks_ += resultBlocks_.total();
         sessionBlocks_ += resultBlocks_.total();
+        // 1805f8810: four seats pay 400 BLOCK once, after a fully manual series.
+        if (arena_ && track_ == 4 && std::ranges::none_of(sessionResults_, [](const auto& row) { return row.result.autoPlay; })) {
+            const int bonus = std::clamp(99999999 - blocks_, 0, 400);
+            blocks_ += bonus;
+            sessionBlocks_ += bonus;
+        }
         if (blasterFolder()) {
             // Commit a reserved STANDARD charge with the manual result. Backing
             // out of MATCHING, cancelling a stage and AUTO never spend a charge.
@@ -2344,6 +2392,11 @@ void Cabinet::stageFinished(const Result& result, double nowMs) {
     forceAfter_ = result.autoPlay ? forceBefore_ : totalForce();
     forceEffect_ = forceEffect(forceBefore_, forceAfter_);
     forceDone_ = forceEffect_ == 0;
+    if (arena_) {
+        arena_->series.finish(result.arenaScores, result.arenaExScores);
+        render_.queueAfp("arena/result", "result_all_arena", "in");
+        if (track_ == 4) render_.queueAfp("arena/result", arena_->finale(), "in");
+    }
     sessionResults_.push_back({track, result});
     if (!result.autoPlay) {
         if (activeCourse_ && (result.outcome == "crash" || sessionResults_.size() == courses_[*activeCourse_].tracks.size()))
@@ -2380,6 +2433,11 @@ std::span<const Cabinet::PaymentOffer> Cabinet::modePayments(int mode) {
         PaymentOffer{"6_pay_text_01f", 2, false, StartType::Megamix}
     };
     static constexpr std::array arena{
+        PaymentOffer{"6_pay_text_01h", 206, true, StartType::ArenaLight},
+        PaymentOffer{"6_pay_text_01h", 267, true, StartType::ArenaStandard},
+        PaymentOffer{"6_pay_text_01h", 2, false, StartType::ArenaLight}
+    };
+    static constexpr std::array single{
         PaymentOffer{"6_pay_text_01h", 206, true, std::nullopt},
         PaymentOffer{"6_pay_text_01h", 267, true, std::nullopt},
         PaymentOffer{"6_pay_text_01h", 2, false, std::nullopt}
@@ -2390,7 +2448,8 @@ std::span<const Cabinet::PaymentOffer> Cabinet::modePayments(int mode) {
     case PremiumMode: return premium;
     case NormalMode: return normal;
     case MegamixMode: return megamix;
-    case 6: case 7: return arena;
+    case ArenaMode: return arena;
+    case 7: return single;
     default: return {};
     }
 }
@@ -2445,6 +2504,13 @@ void Cabinet::startSession(const PaymentOffer& offer) {
     updateAchievements();
     saveProfile();
     sessionType_ = *offer.session;
+    arena_.reset();
+    battleMatch_ = {};
+    if (battleMode()) {
+        render_.queueAfp("megamix/match", "paseli_credit", "page_change");
+        render_.queueAfp("megamix/match", "page_arena", "in");
+        render_.queueAfp("megamix/match", "cursor_02", "in");
+    }
     sessionPaidWithPaseli_ = offer.paseli;
     paymentReceiptPrice_ = offer.paseli ? offer.price : 0;
     track_ = megamix_ ? 3 : 1;
@@ -2481,7 +2547,7 @@ void Cabinet::startSession(const PaymentOffer& offer) {
 double Cabinet::paymentMenuEnd() const {
     // 18025aa56 leaves the arena payment step after 20 ticks. The payment
     // frame stays on screen for the following page of the same component.
-    return paymentAcceptedAt_ + (megamix_ && !paymentCanceled_ ? 20 * 1000. / 120
+    return paymentAcceptedAt_ + (battleMode() && !paymentCanceled_ ? 20 * 1000. / 120
         : render_.afpDuration("payment", "paseli_credit", "out"));
 }
 
@@ -2991,13 +3057,19 @@ void Cabinet::confirm() {
     if (page_ == Page::Crew && roomTab_ == 2 && draftCard_ == appealCard_) return;
     if (page_ == Page::Crew && roomTab_ == 3 && draftStyle_ == boardStyle_ && draftBase_ == boardBase_ && draftStickers_ == placedStickers_) return;
     if (page_ != Page::Pin && page_ != Page::Credit && page_ != Page::Matching && page_ != Page::Caution
-        && page_ != Page::MixFormat && page_ != Page::Matchmake
+        && page_ != Page::BattleFormat && page_ != Page::Matchmake
         && page_ != Page::Saved && page_ != Page::GameEnd
         && page_ != Page::Songs && !(page_ == Page::Summary && activeCourse_))
         play(page_ == Page::Room && RoomPages[roomFocus_] == Page::Caution ? "room_flow/se_05_decide003_high.wav" : Decide);
     switch (page_) {
     case Page::Title: go(Page::Pin); break;
-    case Page::MixFormat: case Page::Matchmake: confirmMegamixMatch(); break;
+    case Page::BattleFormat: case Page::Matchmake: confirmBattleMatch(); break;
+    case Page::ArenaLevel:
+        if (now_ - entered_ >= render_.afpDuration("selection_ui", "window_select", "in")) {
+            play(DifficultyClose);
+            go(Page::Matching);
+        }
+        break;
     case Page::Pin: confirmEntry(); break;
     case Page::Room:
         if (RoomPages[roomFocus_] == Page::Caution) {
@@ -3154,7 +3226,9 @@ void Cabinet::confirm() {
             return;
         }
         if (blasterUnlock_) return;
-        if (activeCourse_) {
+        if (arena_) {
+            go(Page::Summary);
+        } else if (activeCourse_) {
             if (lower(result_.outcome) == "crash" || track_ == static_cast<int>(courses_[*activeCourse_].tracks.size())) {
                 go(Page::Summary);
             } else {
@@ -3174,6 +3248,11 @@ void Cabinet::confirm() {
         }
         break;
     case Page::Summary:
+        if (arena_ && now_ - entered_ < arena_->boardDelay) {
+            arena_->boardDelay = now_ - entered_;
+            arena_->announceAt = -1;
+            return;
+        }
         if (skillTitleAt_ >= 0) {
             if (skillTitleDecidedAt_ >= 0 ||
                 now_ - skillTitleAt_ < render_.afpDuration("skill_effects/windows", "win_skill_change", "in")) return;
@@ -3217,6 +3296,11 @@ void Cabinet::confirm() {
             finishSummaryCount();
             return;
         }
+        if (arena_ && track_ < 4) {
+            ++track_;
+            beginArenaRound();
+            return;
+        }
         practiceUntil_ = 0;
         continuing_ = true;
         exitFocus_ = 1;
@@ -3253,7 +3337,7 @@ void Cabinet::confirm() {
         if (playTab_ == 2) {
             searchEditing_ = false;
             searchComposition_.clear();
-            if (searchMatches_.empty() || activeCourse_ || (megamix_ && settingsReturn_ == Page::Matching)) break;
+            if (searchMatches_.empty() || activeCourse_ || arena_ || (megamix_ && settingsReturn_ == Page::Matching)) break;
             const int selected = searchMatches_[searchFocus_];
             if (settingsReturn_ == Page::Songs && selected != visibleSongs_[songIndex_]) audio_.stopPreview();
             const auto kind = blasterFolder() ? FolderKind::BlasterGate : FolderKind::All;
@@ -3293,9 +3377,10 @@ void Cabinet::back() {
     if (page_ == Page::Songs && megamixLevels()) { backMegamix(); return; }
     if (cardFilterOpen_) { cardFilterOpen_ = false; return; }
     switch (page_) {
-    case Page::Title: case Page::Stage: case Page::Saved: case Page::GameEnd: case Page::MixFormat: return;
+    case Page::Title: case Page::Stage: case Page::Saved: case Page::GameEnd: case Page::BattleFormat:
+    case Page::ArenaLevel: return;
     case Page::Matchmake:
-        if (megamix_->match.pad) toggleMatchPad();
+        if (battleMatch_.pad) toggleMatchPad();
         return;
     case Page::Pin:
         if (entryNext_) break;
@@ -3349,7 +3434,9 @@ void Cabinet::back() {
         }
         break;
     case Page::Matching:
-        if (!activeCourse_) go(Page::Songs);
+        if (arena_) {
+            if (arena_->series.chooseLevel(track_)) go(Page::ArenaLevel);
+        } else if (!activeCourse_) go(Page::Songs);
         else if (track_ == 1) go(Page::Skill);
         break;
     case Page::Result: confirm(); break;
@@ -3478,16 +3565,9 @@ void Cabinet::rotate(int side, int steps) {
         }
         return;
     case Page::Mode: modeIndex_ = wrap(modeIndex_ + steps, ModeCount); break;
-    case Page::MixFormat: {
-        auto& m = megamix_->match;
-        if (m.phase != MegamixMatch::Phase::Format || m.local == (steps > 0)
-            || now_ - m.since < render_.afpDuration("megamix/match", "page_arena", "in")
-                              + render_.afpDuration("megamix/match", "cursor_02", "in")) return;
-        m.local = steps > 0;
-        m.cursorAt = now_;
-        play("menu/audio/cursor/se_04_cursor001_modeselect.wav", 1);
-        return;
-    }
+    case Page::Matchmake: voteArena(steps > 0); return;
+    case Page::ArenaLevel: selectArenaLevel(arena_->chart + steps); return;
+    case Page::BattleFormat: chooseBattleFormat(steps > 0, true); return;
     case Page::Skill: {
         if (now_ - entered_ < skillReadyMs_) return;
         // 180551d69 / 180551eaf: course and level both stop at their respective ends.
@@ -3611,7 +3691,8 @@ std::string Cabinet::optionLabel(Option option) const {
 }
 
 void Cabinet::adjust(Option option, int steps) {
-    if (page_ == Page::Settings && settingsReturn_ != Page::Room && sessionType_ == StartType::Light
+    if (lockedScoreOptions() && (option == Option::Score || option == Option::SCritical)) return;
+    if (page_ == Page::Settings && settingsReturn_ != Page::Room && lightStart()
         && (option == Option::Ars || option == Option::Score || option == Option::SCritical)) return;
     const int value = optionValue(option) + steps * (option == Option::Brightness ? 25 : 1);
     switch (option) {
@@ -3663,6 +3744,7 @@ void Cabinet::adjust(Option option, int steps) {
 }
 
 int Cabinet::optionChoice(Option option) const {
+    if (lockedScoreOptions() && (option == Option::Score || option == Option::SCritical)) return 1;
     if (option == Option::Brightness) return (100 - options_.brightness) / 25;
     if (option == Option::Position) return std::array{2,3,0,1,4}[options_.timingPosition];
     if (option == Option::Rate) return std::min(optionValue(option), optionChoices(option) - 1);
@@ -3672,7 +3754,7 @@ int Cabinet::optionChoice(Option option) const {
 int Cabinet::optionChoices(Option option) const {
     if (option == Option::Rate)
         return options_.sCritical && (page_ != Page::Settings || settingsReturn_ == Page::Room
-                                      || sessionType_ != StartType::Light) ? 3 : 2;
+                                      || !lightStart()) ? 3 : 2;
     if (option == Option::Position) return 5;
     if (option == Option::Brightness || option == Option::BestScore) return 3;
     if (option == Option::Timing || option == Option::TimingMs || option == Option::Challenge) return 4;
@@ -3823,7 +3905,7 @@ void Cabinet::input(const GameInput& input) {
             knobRemainder_[side] += movement[side];
             int steps = static_cast<int>(knobRemainder_[side] / 20);
             knobRemainder_[side] -= steps * 20.f;
-            if (page_ == Page::MixFormat) {
+            if (page_ == Page::BattleFormat || page_ == Page::Matchmake) {
                 formatStep += (steps > 0) - (steps < 0);
                 continue;
             }
@@ -3847,7 +3929,7 @@ void Cabinet::input(const GameInput& input) {
             dragged_ = false;
             if (page_ == Page::Matchmake && landscape()) {
                 auto* target = menuTarget(input.x, input.y);
-                megamix_->match.pressedDigit = target && target->GetAttribute<std::string>("data-action", "") == "mix-digit"
+                battleMatch_.pressedDigit = target && target->GetAttribute<std::string>("data-action", "") == "battle-digit"
                     ? target->GetAttribute<int>("data-value", -2) : -2;
             }
             if (page_ == Page::Settings) {
@@ -4025,7 +4107,7 @@ void Cabinet::input(const GameInput& input) {
     }
     if (down && !input.repeat) {
         if (input.button < 0 && ((page_ == Page::Pin && entryStep_ == EntryStep::Pin)
-            || (page_ == Page::Matchmake && megamix_->match.phase == MegamixMatch::Phase::RoomCode))) {
+            || (page_ == Page::Matchmake && battleMatch_.phase == BattleMatch::Phase::RoomCode))) {
             int digit = -1;
             if (key >= SDL_SCANCODE_1 && key <= SDL_SCANCODE_9) digit = key - SDL_SCANCODE_1 + 1;
             else if (key >= SDL_SCANCODE_KP_1 && key <= SDL_SCANCODE_KP_9) digit = key - SDL_SCANCODE_KP_1 + 1;
@@ -4088,6 +4170,7 @@ void Cabinet::input(const GameInput& input) {
                 else if (page_==Page::Songs && songConfirm_) closeSongOverlay(false);
                 else if (page_ == Page::Songs && !sortOpen_) openSettings();
                 else if (page_ == Page::Matching) openSettings();
+                else if (page_ == Page::Summary && arena_) switchArenaResult();
                 else if (page_ == Page::Room) enter(Page::Crew);
                 else if (page_ == Page::Settings) back();
                 else if (page_ == Page::Generator || page_ == Page::Valkyrie) go(Page::Room);

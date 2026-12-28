@@ -60,6 +60,23 @@ float StageLaser::positionAt(double tick) const {
     return static_cast<float>(std::lerp(start.position, end.position, t));
 }
 
+// Both battles consume the original scoring checks. Arena does not enable
+// section scoring on the player's chart, which would redirect the chain.
+static void forScorePoints(const auto& notes, const auto& checks, auto emit) {
+    for (const auto& note : notes)
+        if (!note.longNote) emit(note.start, true);
+    for (const auto& check : checks)
+        if (check.scores) emit(check.time, false);
+}
+
+ScoreTimeline StageChart::scoreTimeline() const {
+    ScoreTimeline result{{}, gaugeGain_};
+    result.points.reserve(stats_.total);
+    forScorePoints(notes, checks_, [&](double time, bool chip) { result.points.push_back({time, chip}); });
+    std::ranges::stable_sort(result.points, {}, &StageScoreSection::Point::time);
+    return result;
+}
+
 StageChart::StageChart(const nlohmann::json& source, bool mirror, bool excessive, bool ars, bool autoPlay,
                        double permissiveRate, int randomMode, uint32_t seed, bool ultra)
     : endMs(source.at("chart_end").at("time_ms").get<double>()),
@@ -637,10 +654,7 @@ StageChart::StageChart(const nlohmann::json& source, bool mirror, bool excessive
     stats_.maxEx = 5 * totalChips_ + 2 * sustained;
     if (const auto sections = source.find("score_sections"); sections != source.end()) {
         for (const auto& start : *sections) scoreSections_.push_back({start.get<double>(), {}, {}});
-        for (const auto& note : notes)
-            if (!note.longNote) scoreSection(note.start).points.push_back({note.start, true});
-        for (const auto& check : checks_)
-            if (check.scores) scoreSection(check.time).points.push_back({check.time, false});
+        forScorePoints(notes, checks_, [&](double time, bool chip) { scoreSection(time).points.push_back({time, chip}); });
         for (auto& section : scoreSections_) {
             std::ranges::stable_sort(section.points, {}, &StageScoreSection::Point::time);
             section.hits.reserve(section.points.size());
@@ -1389,8 +1403,7 @@ void StageChart::applyResult(int result, Kind kind, double objectMs, bool slam) 
         return;
     }
 
-    const double effectiveChange = hit ? gaugeGain_ * (chip ? 4 : 1) * (near ? 1. / 3 : 1)
-                                       : chip ? -.02 : -.005;
+    const double effectiveChange = effectiveGaugeChange(gaugeGain_, chip, hit, near);
     effectiveGauge_ = std::clamp(effectiveGauge_ + effectiveChange, 0.0, 1.0);
     if (stats_.excessive && excessiveGauge_ > 0) {
         excessiveGauge_ = std::clamp(excessiveGauge_ + effectiveChange * (hit ? .55 : 2), 0.0, 1.0);

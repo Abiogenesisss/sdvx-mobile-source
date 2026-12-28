@@ -6,6 +6,16 @@
 #include <algorithm>
 
 namespace sdvx {
+
+NavigatorCue arenaResultCue(int round, int rank, bool alternate) {
+    using enum NavigatorCue;
+    // 1803a43b3 / 1803a4772 use two intermediate lines per state.
+    // 1803a5649 uses the common win/loss lines except for second place.
+    if (round == 4) return rank == 1 ? MegamixWin : rank == 2 ? ArenaSecond : MegamixLose;
+    if (round == 1) return alternate ? ArenaFirstAlt : ArenaFirst;
+    if (rank == 1) return alternate ? ArenaLeadingAlt : ArenaLeading;
+    return alternate ? ArenaTrailingAlt : ArenaTrailing;
+}
 namespace {
 struct CrewAfp {
     std::string_view folder, animation, clip;
@@ -64,6 +74,13 @@ constexpr Behavior behavior(NavigatorCue cue) {
     case PremiumStart: return {"music15.wav"};
     case Matching: return {"match01.wav", "In", "Idle"};
     case ArenaSearch: return {"arena01.wav"};
+    case ArenaLeading: return {"arena02.wav"};
+    case ArenaLeadingAlt: return {"arena03.wav"};
+    case ArenaFirst: return {"arena04.wav"};
+    case ArenaFirstAlt: return {"arena05.wav"};
+    case ArenaTrailing: return {"arena06.wav"};
+    case ArenaTrailingAlt: return {"arena07.wav"};
+    case ArenaSecond: return {"arena08.wav"};
     case ForceIncrease: return {"result12.wav"};
     case ForceLevelUp: return {"result13.wav"};
     case ForceClassUp: return {"result14.wav"};

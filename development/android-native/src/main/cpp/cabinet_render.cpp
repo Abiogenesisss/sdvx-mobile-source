@@ -144,7 +144,7 @@ void Cabinet::draw(double nowMs) {
         const double elapsed = nowMs - coveredAt_;
         if (settingsReturn_ == Page::Songs) drawSongs(elapsed);
         else if (settingsReturn_ == Page::Matching) drawMatching(elapsed);
-        else if (settingsReturn_ == Page::Matchmake) drawMegamixMatch();
+        else if (settingsReturn_ == Page::Matchmake) drawBattleMatch();
         else drawRoom(nowMs - roomStarted_);
         flushLabels();
         const double opening = render_.afpDuration("selection_ui", "lane_preview", "in");
@@ -324,9 +324,10 @@ void Cabinet::drawScene(double elapsed) {
     case Page::Mode: drawMode(elapsed); break;
     case Page::Skill: drawSkill(elapsed); break;
     case Page::Credit: drawCredit(elapsed); break;
-    case Page::MixFormat: drawMegamixFormat(); break;
-    case Page::Matchmake: drawMegamixMatch(); break;
+    case Page::BattleFormat: drawBattleFormat(); break;
+    case Page::Matchmake: drawBattleMatch(); break;
     case Page::Songs: drawSongs(elapsed); break;
+    case Page::ArenaLevel: drawArenaLevel(elapsed); break;
     case Page::Matching: drawMatching(elapsed); break;
     case Page::Result:
         drawResult(elapsed);
@@ -336,6 +337,7 @@ void Cabinet::drawScene(double elapsed) {
         break;
     case Page::Summary:
         if (megamix_) drawMegamixResult(elapsed);
+        else if (arena_) drawArenaBoard(elapsed);
         else drawSummary(elapsed);
         break;
     case Page::Exit: drawExit(elapsed); break;
@@ -562,17 +564,18 @@ void Cabinet::footer(bool result) {
     switch (page) {
     case Page::Pin: deadline = entered_ + PinTime; break;
     case Page::Mode: case Page::Credit: deadline = modeStarted_ + ModeTime; break;
-    case Page::MixFormat: case Page::Matchmake: {
-        const auto& match = megamix_->match;
+    case Page::BattleFormat: case Page::Matchmake: {
+        const auto& match = battleMatch_;
         deadline = match.deadline + (match.joinedAt < 0 ? 0 : now_ - match.joinedAt);
         break;
     }
     case Page::Room: deadline = roomStarted_ + RoomTime; break;
+    case Page::ArenaLevel: deadline = entered_ + ArenaLevelTime; break;
     case Page::Skill: deadline = entered_ + skillReadyMs_ + SongTime; break;
     case Page::Exit: deadline = entered_ + ContinueTime; break;
     case Page::Result: deadline = entered_ + ResultTime; break;
     case Page::Summary:
-        deadline = skillTitleAt_ < 0 ? entered_ + SummaryTime :
+        deadline = skillTitleAt_ < 0 ? entered_ + SummaryTime + (arena_ ? arena_->boardDelay : 0.) :
             skillTitleAt_ + render_.afpDuration("skill_effects/windows", "win_skill_change", "in") + SkillTitleTime;
         break;
     default: break;
@@ -590,7 +593,9 @@ void Cabinet::footer(bool result) {
     field("footer-credit", "CREDIT: " + std::to_string(credits_));
     if (page != Page::Pin)
         field("footer-paseli", "PASELI: " + std::to_string(paseli_));
-    if (result) ap("cabinet", "operation_result", "operation_01", 0, 1785, 0);
+    if (result && arena_ && page == Page::Summary)
+        render_.afp("megamix/result", "operation_result", "operation_03", 0, false, {0,1794,1000,70});
+    else if (result) ap("cabinet", "operation_result", "operation_01", 0, 1785, 0);
 }
 
 void Cabinet::drawRoom(double elapsed) {
@@ -1139,7 +1144,7 @@ void Cabinet::drawCredit(double elapsed) {
     const double intro = render_.afpDuration("payment", "paseli_credit", "in");
     const bool leaving = paymentAcceptedAt_ >= 0;
     const double phase = leaving ? now_ - paymentAcceptedAt_ : elapsed;
-    if (leaving && megamix_ && !paymentCanceled_) {
+    if (leaving && battleMode() && !paymentCanceled_) {
         const double change = render_.afpDuration("megamix/match", "paseli_credit", "page_change");
         render_.afp("megamix/match", "paseli_credit", phase < change ? "page_change" : "page_change_end", phase);
     } else if (!leaving || phase < render_.afpDuration("payment", "paseli_credit", "out"))
@@ -1196,6 +1201,10 @@ void Cabinet::drawCredit(double elapsed) {
                 } else if (modeIndex_ == PremiumMode) {
                     text(".payment-premium-one", "10分間レベル制限無く楽曲が遊べます。");
                     text(".payment-premium-two", "「演奏途中終了機能」や「リトライ機能」が使えます。");
+                } else if (modeIndex_ == ArenaMode) {
+                    const bool standard = offer.session == StartType::ArenaStandard;
+                    text(".payment-premium-one", standard ? "STANDARD START　通常・ULTIMATE 対応" : "LIGHT START　通常対戦");
+                    text(".payment-premium-two", "CPU 3人と全4曲で対戦します。");
                 } else if (modeIndex_ == MegamixMode) {
                     // 18097e490, local payment description for one complete battle.
                     text(".payment-premium-one", "「メガミックスバトル」を");
@@ -1470,7 +1479,7 @@ void Cabinet::drawNextArea(double elapsed, bool leaving) {
         });
         nextAreaLabelsReady_ = true;
     }
-    const bool finalTrack = activeCourse_ ? track_ == int(courses_[*activeCourse_].tracks.size()) : track_ >= 3;
+    const bool finalTrack = activeCourse_ ? track_ == int(courses_[*activeCourse_].tracks.size()) : track_ >= (arena_ ? 4 : 3);
     Bindings art{{"jacket_usr", track.asset(track.jacket)},
         {"track", sessionType_ == StartType::Premium ? "next_area/track_premium_i_eeb.png"
             : exTrack() ? "next_area/track_ex_i_eeb.png"
@@ -1582,7 +1591,7 @@ void Cabinet::drawSongs(double elapsed) {
         const auto& row = song().charts[i].track;
         const float x = 43 + 114.5f * i;
         const bool focused = i == chartIndex_;
-        if (focused) render_.image("menu/cursor_level_4c75cdfe4e.png", {x - 16, 1046, 144, 122});
+        if (focused) render_.image("selection_ui/tex/cursor_level.png", {x - 16, 1046, 144, 122});
         const Rect badge{x, 1058, 110, 110};
         render_.image("song_row/level_panel_" + lower(row.label) + ".png", badge);
         drawDifficultyDigits(render_, row.level, badge, true);
@@ -1721,9 +1730,11 @@ void Cabinet::drawSongOverlay() {
     const double elapsed=now_-songOverlayAt_;
     const double intro=render_.afpDuration("selection_ui",movie,"in");
     const bool leaving=songOverlayOutAt_>=0;
+    Bindings overlay;
+    if (!sortOpen_) overlay.emplace("jacket", chart().track.asset(chart().track.jacket));
+    if (arena_) overlay.emplace("txt_op_back", "");
     render_.afp("selection_ui",movie,leaving?"out":elapsed<intro?"in":"in_end",
-        leaving?now_-songOverlayOutAt_:elapsed,false,Screen,
-        sortOpen_?Bindings{}:Bindings{{"jacket",chart().track.asset(chart().track.jacket)}});
+        leaving?now_-songOverlayOutAt_:elapsed,false,Screen,overlay);
     if (leaving || elapsed<intro) return;
     if (sortOpen_) {
         if (document_) {
@@ -1738,16 +1749,17 @@ void Cabinet::drawSongOverlay() {
     const auto& track=chart().track;
     field("confirm-title", track.title);
     field("confirm-artist", track.artist);
-    const bool light = sessionType_ == StartType::Light;
+    const bool light = lightStart();
     const auto rate = options_.ultra && !light ? (options_.ars ? "panel_ultra_ars" : "panel_ultra")
         : options_.excessive ? (options_.ars && !light ? "panel_excessive_ars" : "panel_excessive") : "panel_effective";
     flushLabels();
     render_.image(std::string("selection_ui/")+rate+".png",{461,819,254,36});
-    const auto [begin, end] = chartRange(song(), activeFolderKind());
+    const auto& selected = arena_ ? songs_[arenaRound().pick.song] : song();
+    const auto [begin, end] = chartRange(selected, arena_ ? FolderKind::All : activeFolderKind());
     for (int i=begin;i<end;++i) {
-        const auto& item=song().charts[i].track;
+        const auto& item=selected.charts[i].track;
         const Rect box{470+125.f*i,888,110,110};
-        if (i==chartIndex_) render_.image("menu/cursor_level_4c75cdfe4e.png",{box.x-16,box.y-6,144,122});
+        if (i==(arena_ ? arena_->chart : chartIndex_)) render_.image("selection_ui/tex/cursor_level.png",{box.x-16,box.y-6,144,122});
         drawLevelBadge(render_,item.label,item.level,box);
     }
 }
@@ -1781,13 +1793,14 @@ void Cabinet::drawMatching(double elapsed) {
 
 void Cabinet::drawMatchingPanel(double elapsed, bool departing) {
     const auto& track = stageTrack();
-    const bool finalTrack = activeCourse_ ? track_ == int(courses_[*activeCourse_].tracks.size()) : track_ >= 3;
+    const bool finalTrack = activeCourse_ ? track_ == int(courses_[*activeCourse_].tracks.size()) : track_ >= (arena_ ? 4 : 3);
     const std::string trackArt = exTrack() ? "hud/hud_track_05.png"
         : track_ == 3 && !finalTrack ? "hud/hud_track_03.png"
         : "menu/art/hud_track_0" + std::to_string(finalTrack ? 4 : track_) + ".png";
-    constexpr auto atlas = "runtime/matching-card";
-    constexpr int atlasHeight = 570;
+    const auto atlas = arena_ ? "runtime/arena-matching-card" : "runtime/matching-card";
+    const int atlasHeight = arena_ ? 570 + 3 * 360 : 570;
     constexpr Rect difficulty{0, 362, 200, 50};
+    constexpr Rect cpuLevel{212, 362, 200, 50};
     struct SongField {
         const char* slot;
         std::string_view value;
@@ -1805,6 +1818,10 @@ void Cabinet::drawMatchingPanel(double elapsed, bool departing) {
         render_.captureImage(atlas, 960, atlasHeight, [&] {
             drawProfile({0, 0, 960, 360}, false);
             if (!track.megamix) drawHorizontalLevel(render_, track, difficulty, .75f);
+            if (arena_) {
+                drawHorizontalLevel(render_, track.arena->opponents, cpuLevel, .75f);
+                for (int i = 1; i < 4; ++i) drawBattleProfile(i, 570.f + 360 * (i - 1));
+            }
             // 1803660e0 uses Maru Gothic W4 at 22 for the four song fields.
             for (const auto& field : fields)
                 render_.text(field.value, 0, field.region.y + field.baseline, 22,
@@ -1818,8 +1835,7 @@ void Cabinet::drawMatchingPanel(double elapsed, bool departing) {
         matchingCardReady_ = true;
     }
     const auto binding = [&](Rect region) {
-        return ImageBinding{atlas, {region.x, atlasHeight - region.y, region.w, -region.h},
-                            {0, 0, region.w, region.h}};
+        return captured(atlas, atlasHeight, region);
     };
     Bindings panel{{"song_jacket", track.asset(track.jacket)}, {"level_yoko", binding(difficulty)},
         {"song_bpm", binding(bpm)},
@@ -1836,7 +1852,11 @@ void Cabinet::drawMatchingPanel(double elapsed, bool departing) {
                 matchingIntro ? elapsed : elapsed - matchingIn, !matchingIntro, Screen, panel);
     if (!matchingIntro) {
         const double intro = render_.afpDuration("matching", "big_2_ready", "in");
-        // maching_ue places the local big_2_ready player window at (0, 901).
+        // maching_ue places moni_00 through moni_03 at 299 px intervals.
+        if (arena_) for (int i = 3; i > 0; --i)
+            render_.afp("matching", "big_2_ready", elapsed < intro ? "in" : "in_end", elapsed, false,
+                {0, 901.f - i * 299, 1080, 500},
+                {{"nameplate", binding({0, 570.f + 360 * (i - 1), 960, 360})}, {"level", binding(cpuLevel)}});
         render_.afp("matching", "big_2_ready", elapsed < intro ? "in" : "in_end", elapsed, false, {0, 901, 1080, 500},
             {{"nameplate", binding({0, 0, 960, 360})}, {"level", binding(difficulty)}});
     }
@@ -1887,7 +1907,7 @@ void Cabinet::drawResult(double elapsed) {
     uiLayer("result-grid");
     drawUiLayers();
     navigator_.draw(CrewScene::Result);
-    if((characterView_ || (held_[FXL] && held_[FXR])) && (forceAt_ < 0 || forceDone_)) { footer(true); return; }
+    if(page_ == Page::Result && (characterView_ || (held_[FXL] && held_[FXR])) && (forceAt_ < 0 || forceDone_)) { footer(true); return; }
     Bindings data{{"rate_title",activeCourse_ ? "result_original/txt_permissive_rate.png" :
         result_.ultra ? "result_original/txt_ultra_rate.png" :
         result_.excessive ? "result_original/txt_excessive_rate.png" : "result_original/txt_effective_rate.png"},
@@ -2355,7 +2375,7 @@ void Cabinet::drawSettings(double elapsed) {
     };
     const double intro=render_.afpDuration("settings","page_option","in");
     const bool premium = settingsReturn_ == Page::Room || sessionType_ == StartType::Premium;
-    const bool light = !premium && sessionType_ == StartType::Light;
+    const bool light = !premium && lightStart();
     constexpr auto tabLabel = "runtime/controller-tab-label";
     if (!controllerTabLabelReady_) {
         render_.captureImage(tabLabel, 198, 30, [&] {
@@ -2381,7 +2401,8 @@ void Cabinet::drawSettings(double elapsed) {
         const bool focus=optionFocus_==static_cast<int>(slot.option);
         std::string clip=slot.option==Option::Score ? (value?"score_ex":"score_nomal")
             : optionArtwork(slot.option,value)=="option_off" ? "no_select" : "select";
-        if (light && (slot.option == Option::Score || slot.option == Option::SCritical || slot.option == Option::Ars))
+        if (((light || lockedScoreOptions()) && (slot.option == Option::Score || slot.option == Option::SCritical)) ||
+            (light && slot.option == Option::Ars))
             clip += "_disabled";
         movie(optionArtwork(slot.option,value),clip,slot.bounds,0,focus);
     }

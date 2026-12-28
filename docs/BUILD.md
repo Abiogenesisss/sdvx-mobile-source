@@ -65,6 +65,12 @@ sdkmanager.bat --sdk_root="$env:ANDROID_HOME" 'platform-tools' 'platforms;androi
 
 Android 端在双方曲单确认、开始 NEXT AREA 时准备本局片段、判定数据和舞台图形。资源就绪后进入 READY，再显示先后攻提示。播放当前回合时，后台准备下一轮可选的过门和正文。每次过门共 32 拍，前 16 拍保持原速，后 16 拍过渡到下一段的折算速度。变速、尾音均衡和压缩使用现有 BASS_FX，音色和瞬态可能与街机不同。无需 Windows 试验场或额外音频插件。
 
+### ARENA BATTLE 素材
+
+`tools/prepare-graphics.py` 会在共用的对战资源之后运行 `prepare-arena-ui.py`，从七代 `data/graphics/ver07` 导出投票、三席血条、排名和个人胜负演出到 `src/main/assets/arena`。匹配窗口、六位数字键盘、CPU 头像和音效复用混音资源。原版 `hud_score_ex` 随 `compile-hud.py` 导出，启用 EX 分时由 `hud_main` 同时显示普通分和 EX 分。从已有的图形目录增量更新时，也要更新该 HUD。
+
+对战使用现有的本地曲库和 VOX 文件。普通场改打其他难度时，舞台在原有的曲目预载任务里读取 CPU 的谱面。双方共用同一条音乐时钟。无需额外音源或匹配服务。
+
 ## 4. 单独运行双级 FX 音频回归测试
 
 在仓库根目录运行。需要主机用 C++20 编译器和 nlohmann/json 头文件；用 MSVC 时请打开 Visual Studio 开发者终端。

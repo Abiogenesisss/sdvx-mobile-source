@@ -6,6 +6,7 @@
 #include "cabinet_rewards.h"
 #include "cabinet_navigator.h"
 #include "megamix_battle.h"
+#include "arena.h"
 #include "stage.h"
 #include <algorithm>
 #include <map>
@@ -42,7 +43,7 @@ public:
     float rotaryDelta(int side, float dx, float dy) const;
     bool landscape() const {
         return page_ == Page::Crew || (page_ == Page::Settings && !lanePreview_) ||
-               (page_ == Page::Matchmake && megamix_->match.pad && !transition_);
+               (page_ == Page::Matchmake && battleMatch_.pad && !transition_);
     }
     void setDisplayReady(bool ready, double now);
     void releaseGraphics();
@@ -83,7 +84,7 @@ private:
 
     enum class Page {
         Title, Pin, Room, Generator, Valkyrie, Crew, Caution, Mode, Credit, Skill, Songs,
-        Matching, Stage, Result, Summary, Exit, Saved, GameEnd, Settings, MixFormat, Matchmake
+        Matching, Stage, Result, Summary, Exit, Saved, GameEnd, Settings, BattleFormat, Matchmake, ArenaLevel
     };
     static constexpr std::array RoomPages{Page::Generator, Page::Caution, Page::Valkyrie};
     static constexpr std::array AchievementFolders{24,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,25,26,27};
@@ -93,13 +94,14 @@ private:
     static constexpr std::array<std::string_view, 12> PinKeys{"7", "8", "9", "4", "5", "6", "1", "2", "3", "0", "00", "←"};
     static constexpr std::string_view ModeLetters = "efgabdhi";
     static constexpr int ModeCount = ModeLetters.size();
-    static constexpr int BlasterMode = 0, SkillMode = 1, PremiumMode = 2, NormalMode = 3, MegamixMode = 5, DefaultPaseli = 114514;
+    static constexpr int BlasterMode = 0, SkillMode = 1, PremiumMode = 2, NormalMode = 3, MegamixMode = 5, ArenaMode = 6, DefaultPaseli = 114514;
     static constexpr double PinTime = 20000, ModeTime = 60000, RoomTime = 90000, SongTime = 60000, ResultTime = 30000, SummaryTime = 12000, ContinueTime = 10000;
     static constexpr double SkillTitleTime = 40000;
+    static constexpr double ArenaLevelTime = 10000;
     double songTime() const { return megamix_ ? megamix_->limit : SongTime; }
     static constexpr double ResultGradeAt = 300;
     static constexpr double SkillBonusWait = 500000.0 / 120, SkillBonusResultWait = 1500000.0 / 120;
-    enum class StartType { Light, Standard, Premium, Skill, Blaster, Megamix };
+    enum class StartType { Light, Standard, Premium, Skill, Blaster, Megamix, ArenaLight, ArenaStandard };
     enum class PinPhase { Create, Repeat, Verify };
     enum class EntryStep { CardRead, Registration, Transfer, Terms, Pin, Code, Name, Loading, Profile, PaymentCheck, PaymentNotice, ModeSelect };
     static constexpr std::string_view NameCharacters = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 !?#$&*.-";
@@ -248,17 +250,16 @@ private:
         Selection selection;
         Result result;
     };
-    struct MegamixMatch {
-        enum class Phase { Format, Decide, LeaveFormat, RoomCode, CloseCode, Search, Fill, Paired, Draw, Reveal, Close };
+    struct BattleMatch {
+        enum class Phase { Format, Decide, LeaveFormat, RoomCode, CloseCode, Search, Fill, Paired, Vote, Rule, CloseRule, Draw, Reveal, Close };
         Phase phase = Phase::Format;
-        bool local = false, pad = false, labelsReady = false, modeOut = false;
+        bool second = false, points = true, pad = false, labelsReady = false, modeOut = false;
         double since = 0, deadline = 0, fullAt = -1, padAt = 0, searchAt = -1, joinedAt = -1;
         int cursorY = 652, pressedDigit = -2;
         double cursorAt = 0;
         std::string digits;
     };
     struct MegamixSelection {
-        MegamixMatch match;
         enum class Step { Songs, OwnLevels, RivalLevels };
         Step step = Step::Songs;
         std::vector<MegamixCandidate> candidates, own, rival;
@@ -286,12 +287,40 @@ private:
         double announcementInMs = 0;
         double announcementOutOffset = -1;
     };
+    struct ArenaSelection {
+        arena::Series series;
+        int chart = 0;
+        Selection stage;
+        bool labelsReady = false;
+        bool personal = false;
+        double announceAt = -1, boardDelay = 0;
+        const char* finale() const {
+            return series.board.ranks[0] == 1 ? "arena_totalresult_win" : "arena_totalresult_lose";
+        }
+    };
 
     const Song& song() const { return songs_[visibleSongs_[songIndex_]]; }
     const Chart& chart() const;
     const Selection& stageTrack() const {
+        if (arena_) return arena_->stage;
         return megamix_ && megamix_->stage.megamix ? megamix_->stage : chart().track;
     }
+    const arena::Round& arenaRound() const { return arena_->series.rounds[track_ - 1]; }
+    bool arenaMode() const {
+        return sessionType_ == StartType::ArenaLight || sessionType_ == StartType::ArenaStandard;
+    }
+    bool battleMode() const { return megamix_.has_value() || arenaMode(); }
+    bool lightStart() const { return sessionType_ == StartType::Light || sessionType_ == StartType::ArenaLight; }
+    bool arenaUltimate() const { return sessionType_ == StartType::ArenaStandard && battleMatch_.second; }
+    bool lockedScoreOptions() const { return page_ == Page::Settings && settingsReturn_ != Page::Room && arenaUltimate(); }
+    bool dealArena();
+    void beginArenaRound();
+    void selectArenaLevel(int level);
+    void drawArenaLevel(double elapsed);
+    void drawArenaBoard(double elapsed);
+    void switchArenaResult();
+    void drawArenaVote(double age);
+    void voteArena(bool points);
     bool megamixLevels() const { return megamix_ && megamix_->choosingLevels(); }
     bool prepareMegamix();
     void confirmMegamix(bool timeout = false);
@@ -300,13 +329,14 @@ private:
     void changeMegamixStep(MegamixSelection::Step);
     void launchMegamix();
     void drawMegamixSelection();
-    void setMatchPhase(MegamixMatch::Phase phase);
-    void updateMegamixMatch();
-    void confirmMegamixMatch(bool timeout = false);
+    void chooseBattleFormat(bool second, bool rotary);
+    void setMatchPhase(BattleMatch::Phase phase);
+    void updateBattleMatch();
+    void confirmBattleMatch(bool timeout = false);
     void matchDigit(int digit);
     void toggleMatchPad();
-    void drawMegamixFormat();
-    void drawMegamixMatch();
+    void drawBattleFormat();
+    void drawBattleMatch();
     void drawMegamixResult(double elapsed);
     const Record& record(const Selection&) const;
     int totalForce() const;
@@ -439,6 +469,8 @@ private:
     void drawSubscreenHeader(bool room);
     void drawCustomization(double elapsed);
     void drawProfile(Rect bounds, bool draft);
+    static ImageBinding captured(const char* path, int height, Rect region);
+    void drawBattleProfile(int seat, float y);
     void drawResultProfile(const char* id);
     void drawPlayerCard(Rect bounds, int style, bool draft);
     void drawSearch(double elapsed);
@@ -532,6 +564,8 @@ private:
     std::unordered_map<std::string, Record> records_;
     std::vector<SessionTrack> sessionResults_;
     std::optional<MegamixSelection> megamix_;
+    BattleMatch battleMatch_{};
+    std::optional<ArenaSelection> arena_;
     Result result_;
     int previousBest_ = 0, resultBlasterBefore_ = 0, quickRetries_ = 0;
     bool resultRecordArtReady_ = false;

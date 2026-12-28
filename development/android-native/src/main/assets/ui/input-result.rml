@@ -14,6 +14,9 @@
             <div class="target-group summary-main">
                 <div class="target" data-action="confirm" data-value="0" style="left:0px; top:1620px; width:1080px; height:300px;"></div>
             </div>
+            <div class="target-group arena-result">
+                <div class="target" data-action="arena-result" data-value="0" style="left:217px; top:1765px; width:366px; height:135px;"></div>
+            </div>
             <div class="target-group summary-bonus">
                 <div class="target" data-action="confirm" data-value="0" style="left:180px; top:810px; width:720px; height:300px;"></div>
             </div>

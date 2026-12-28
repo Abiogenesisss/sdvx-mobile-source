@@ -11,19 +11,8 @@ namespace sdvx {
 namespace {
 
 using Json = nlohmann::json;
-constexpr int fullScore = 10'000'000;
-
-// 18012e420 and 180306a50 draw a 32-bit MT value, reject the incomplete
-// final group, then take the remainder. A singleton consumes no random bits.
-unsigned draw(std::mt19937& generator, unsigned count) {
-    if (count == 1) return 0;
-    constexpr uint64_t span = 1ULL << 32;
-    const uint64_t limit = span - span % count;
-    unsigned n;
-    do n = generator();
-    while (n >= limit);
-    return n % count;
-}
+using battle::draw;
+using battle::fullScore;
 
 constexpr auto fxRows = "FXBUTTON EFFECT INFO";
 constexpr auto tabRows = "TAB EFFECT INFO";
@@ -333,7 +322,7 @@ std::vector<MegamixCandidate> megamixCpuDeck(std::span<const MegamixCandidate> c
             deck[it->second] = candidate;
     }
     std::mt19937 generator(seed);
-    for (size_t i = 1; i < deck.size(); ++i) std::swap(deck[i], deck[draw(generator, unsigned(i + 1))]);
+    battle::shuffle(deck, generator);
     if (deck.size() > 5) deck.resize(5);
     return deck;
 }
@@ -403,45 +392,11 @@ void MegamixBattle::begin() {
     }
     const int target = weighted / weights;
     const auto& round = rounds_[turn_];
-    chipsLeft_ = round.chips;
-    sustainedLeft_ = round.sustained;
-    const int total = round.chips + round.sustained;
-
-    // 180359422. Only a chip can carry an odd half-hit (NEAR).
-    const int halves = int((target + 1LL) * 2 * total / fullScore);
-    int chipHalves = int(1LL * halves * round.chips / total);
-    if (round.chips && ((chipHalves ^ halves) & 1)) ++chipHalves;
-    longHits_ = (halves - chipHalves) / 2;
-    const int hits = chipHalves / 2, odd = chipHalves % 2;
-    const int pairs = std::min(hits, round.chips - odd - hits);
-
-    // 180358f94 copies the assignment stream before the per-round split.
-    assignments_ = random_;
-    const int split = pairs / 2 + int(draw(random_, unsigned(pairs - pairs / 2 + 1)));
     const float percent = !row.cpuGear ? 70.f : turn == 12 ? 75.f : 80.f;
-    const int critical = hits - split;
-    const int sCritical = int(float(critical) * percent * .01f);
-    chipPool_ = {sCritical, critical - sCritical, odd + 2 * split, round.chips - odd - hits - split};
+    pool_.reset(random_, round.chips, round.sustained, target, percent);
     cpuIndex_ = playerIndex_ = 0;
     cpu_ = player_ = {};
     if (row.gear || row.cpuGear) cpu_.pace = player_.pace = 3;
-}
-
-void MegamixBattle::Points::add(bool chip, int judgment) {
-    if (judgment < 2 || judgment > 8) {
-        pace = 0;
-        return;
-    }
-    const bool near = judgment == 2 || judgment == 8;
-    if (near)
-        pace = std::min(pace, 1);
-    else if (chip && judgment != 4 && judgment != 6)
-        pace = std::min(pace, 2);
-    halfHits += near ? 1 : 2;
-    if (!chip || near)
-        ex += 2;
-    else
-        ex += judgment == 4 || judgment == 6 ? 5 : 4;
 }
 
 void MegamixBattle::update(const StageChart& chart, double clockMs) {
@@ -464,28 +419,17 @@ void MegamixBattle::update(const StageChart& chart, double clockMs) {
         // then draws without replacement from the corresponding judgment pool.
         while (cpuIndex_ < section.points.size() && section.points[cpuIndex_].time < clockMs) {
             const bool chip = section.points[cpuIndex_++].chip;
-            if (chip) {
-                int n = int(draw(assignments_, unsigned(chipsLeft_--)));
-                size_t group = 0;
-                while (n >= chipPool_[group]) n -= chipPool_[group++];
-                --chipPool_[group];
-                constexpr int ids[] = {6, 7, 8, 10};
-                cpu_.add(true, ids[group]);
-            } else {
-                const bool hit = int(draw(assignments_, unsigned(sustainedLeft_--))) < longHits_;
-                if (hit) --longHits_;
-                cpu_.add(false, hit ? judgmentCritical : judgmentMiss);
-            }
+            cpu_.add(chip, pool_.take(chip));
         }
         const int total = round.chips + round.sustained;
         const int maxEx = round.chips * 5 + round.sustained * 2;
-        const int normal = int(5'000'000LL * player_.halfHits / total);
+        const int normal = player_.score(total);
         if (row.gear || row.cpuGear) {
             row.you = int(1LL * fullScore * player_.ex / maxEx);
             row.cpu = int(1LL * fullScore * cpu_.ex / maxEx);
         } else {
             row.you = normal;
-            row.cpu = int(5'000'000LL * cpu_.halfHits / total);
+            row.cpu = cpu_.score(total);
         }
         if (clockMs < round.endMs || playerIndex_ < section.points.size() || cpuIndex_ < section.points.size())
             return;

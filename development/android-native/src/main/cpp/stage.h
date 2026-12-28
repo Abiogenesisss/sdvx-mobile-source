@@ -24,7 +24,7 @@ public:
         PlayOptions options;
         std::unique_ptr<StageChart> chart;
     };
-    static std::shared_ptr<const SongData> prepareSong(const Selection& selection);
+    static std::shared_ptr<SongData> prepareSong(const Selection& selection);
     static Preparation prepareTrack(const Selection&, PlayOptions, std::shared_ptr<const SongData> song);
     static void queueGraphics(Render& render, const Selection& selection);
     static void queuePreparedImages(Render& render, const SongData& song);
